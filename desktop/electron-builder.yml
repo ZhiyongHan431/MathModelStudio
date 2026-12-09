@@ -15,6 +15,8 @@ extraResources:
     to: backend/app
   - from: ../backend/requirements.txt
     to: backend/requirements.txt
+  - from: bundled-bin
+    to: bin
 mac:
   icon: assets/icon.png
   category: public.app-category.education

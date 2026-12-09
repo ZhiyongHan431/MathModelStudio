@@ -39,20 +39,38 @@ jobs:
           iconutil -c icns assets/icon.iconset -o assets/icon.icns
           rm -rf assets/icon.iconset
 
-      - name: Build Electron macOS App Bundles (arm64 & x64)
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm install
+
+      - name: Build & Package macOS DMGs (with bundled uv + typst per arch)
         working-directory: desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
-          npm install
-          npx electron-builder --mac dir --arm64 --x64 --config electron-builder.yml -c.mac.icon=assets/icon.icns
-          ls -la release/
-
-      - name: Package macOS DMG Installers (arm64 & x64)
-        working-directory: desktop
-        run: |
           VERSION=$(node -p "require('./package.json').version")
           mkdir -p release/dmg
+
+          fetch_bundled_bins() {
+            RUST_TRIPLE="$1"
+            rm -rf bundled-bin
+            mkdir -p bundled-bin /tmp/dl-bins
+            rm -rf /tmp/dl-bins/*
+
+            echo "Downloading uv for ${RUST_TRIPLE}..."
+            curl -fSL "https://github.com/astral-sh/uv/releases/latest/download/uv-${RUST_TRIPLE}.tar.gz" -o /tmp/dl-bins/uv.tar.gz
+            tar -xzf /tmp/dl-bins/uv.tar.gz -C /tmp/dl-bins
+            cp "$(find /tmp/dl-bins -name uv -type f | head -n 1)" bundled-bin/uv
+            chmod +x bundled-bin/uv
+
+            echo "Downloading typst for ${RUST_TRIPLE}..."
+            curl -fSL "https://github.com/typst/typst/releases/latest/download/typst-${RUST_TRIPLE}.tar.xz" -o /tmp/dl-bins/typst.tar.xz
+            tar -xJf /tmp/dl-bins/typst.tar.xz -C /tmp/dl-bins
+            cp "$(find /tmp/dl-bins -name typst -type f | head -n 1)" bundled-bin/typst
+            chmod +x bundled-bin/typst
+
+            ls -lh bundled-bin/
+          }
 
           make_dmg() {
             ARCH_LABEL="$1"
@@ -73,12 +91,20 @@ jobs:
             return 1
           }
 
+          # 1. Apple Silicon (arm64)
+          fetch_bundled_bins "aarch64-apple-darwin"
+          npx electron-builder --mac dir --arm64 --config electron-builder.yml -c.mac.icon=assets/icon.icns
           make_dmg "arm64" "release/mac-arm64"
+
+          # 2. Intel (x64)
+          fetch_bundled_bins "x86_64-apple-darwin"
+          npx electron-builder --mac dir --x64 --config electron-builder.yml -c.mac.icon=assets/icon.icns
           if [ -d "release/mac-x64" ]; then
             make_dmg "x64" "release/mac-x64"
-          elif [ -d "release/mac" ]; then
+          else
             make_dmg "x64" "release/mac"
           fi
+
           ls -lh release/dmg/
 
       - name: Upload DMG Artifacts
@@ -93,10 +119,12 @@ jobs:
         with:
           name: "MathModel Studio ${{ github.ref_name }}"
           body: |
-            ### macOS 一键安装包（零积分 · 直连大模型 API）
+            ### macOS 零依赖一键安装包（内置 uv 自动配置 Python 3.12 + 内置 Typst 秒级编译 PDF）
             - **Apple Silicon (M1 / M2 / M3 / M4)**：下载 `*-arm64.dmg`
             - **Intel 芯片 Mac**：下载 `*-x64.dmg`
 
-            下载后双击 `.dmg`，将 **MathModel Studio** 拖入 `Applications` 文件夹即可使用。
-            *(首次打开如提示“来自身份不明的开发者”，请在访达中右键「MathModel Studio」→ 打开 → 仍要打开，或在终端执行 `xattr -cr "/Applications/MathModel Studio.app"`。)*
+            **零环境准备**：无需手动安装 Homebrew、Python 或 Typst！下载双击 `.dmg` 拖入「应用程序」后，若 macOS 首次拦截未签名应用，在终端运行一行放行即可：
+            ```bash
+            xattr -cr "/Applications/MathModel Studio.app"
+            ```
           files: desktop/release/dmg/*.dmg

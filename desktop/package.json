@@ -1,6 +1,6 @@
 {
   "name": "mathmodel-studio-desktop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "MathModel Studio macOS Desktop App (Direct LLM API, Zero Credits)",
   "author": "MathModel Studio",
   "main": "main.js",
