@@ -1,16 +1,17 @@
 {
   "name": "mathmodel-studio-desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MathModel Studio macOS Desktop App (Direct LLM API, Zero Credits)",
+  "author": "MathModel Studio",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "build:mac": "cd ../frontend && npm run build && cd ../desktop && electron-builder --mac --config electron-builder.yml",
-    "build:mac:arm64": "cd ../frontend && npm run build && cd ../desktop && electron-builder --mac --arm64 --config electron-builder.yml",
-    "build:mac:x64": "cd ../frontend && npm run build && cd ../desktop && electron-builder --mac --x64 --config electron-builder.yml"
+    "build:mac": "cd ../frontend && npm run build && cd ../desktop && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --config electron-builder.yml",
+    "build:mac:arm64": "cd ../frontend && npm run build && cd ../desktop && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64 --config electron-builder.yml",
+    "build:mac:x64": "cd ../frontend && npm run build && cd ../desktop && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --x64 --config electron-builder.yml"
   },
   "devDependencies": {
     "electron": "^33.3.1",
-    "electron-builder": "^25.1.8"
+    "electron-builder": "^26.0.12"
   }
 }
