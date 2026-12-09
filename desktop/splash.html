@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>MathModel Studio 启动中</title>
+    <style>
+      body {
+        margin: 0;
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+        -webkit-app-region: drag;
+        padding: 24px;
+        box-sizing: border-box;
+      }
+      .logo {
+        width: 56px;
+        height: 56px;
+        border-radius: 14px;
+        margin-bottom: 14px;
+        box-shadow: 0 8px 20px rgba(37, 99, 235, 0.22);
+      }
+      .spinner {
+        width: 24px;
+        height: 24px;
+        border: 2.5px solid #e2e8f0;
+        border-top-color: #2563eb;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+        margin: 12px 0 10px;
+      }
+      @keyframes spin {
+        to { transform: rotate(360deg); }
+      }
+      h2 { margin: 0; font-size: 16px; font-weight: 600; }
+      p { margin: 4px 0 0; font-size: 12px; color: #64748b; text-align: center; line-height: 1.5; max-width: 360px; }
+    </style>
+  </head>
+  <body>
+    <img class="logo" src="assets/icon.png" alt="MathModel Studio" />
+    <h2>MathModel Studio</h2>
+    <div class="spinner"></div>
+    <p id="status">正在准备本地数学建模引擎...</p>
+    <script>
+      window.setStatus = (msg) => {
+        const el = document.getElementById("status");
+        if (el) el.textContent = msg;
+      };
+    </script>
+  </body>
+</html>

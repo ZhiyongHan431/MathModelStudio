@@ -1,0 +1,63 @@
+@import "katex/dist/katex.min.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+.titlebar-drag {
+  -webkit-app-region: drag;
+}
+
+.titlebar-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* 优雅的学术论文 Markdown 渲染排版 */
+.prose-paper {
+  @apply text-slate-800 leading-relaxed text-[14.5px];
+}
+.prose-paper h1 {
+  @apply text-2xl font-bold text-slate-900 text-center pb-3 mb-5 border-b border-slate-200;
+}
+.prose-paper h2 {
+  @apply text-lg font-semibold text-slate-900 mt-7 mb-3 pb-1.5 border-b border-slate-100;
+}
+.prose-paper h3 {
+  @apply text-base font-semibold text-slate-800 mt-5 mb-2;
+}
+.prose-paper p {
+  @apply my-3;
+}
+.prose-paper ul {
+  @apply list-disc pl-6 my-3 space-y-1;
+}
+.prose-paper ol {
+  @apply list-decimal pl-6 my-3 space-y-1;
+}
+.prose-paper table {
+  @apply w-full border-collapse my-4 text-sm;
+}
+.prose-paper th {
+  @apply bg-slate-100 font-semibold text-left px-3 py-2 border border-slate-200;
+}
+.prose-paper td {
+  @apply px-3 py-2 border border-slate-200;
+}
+.prose-paper pre {
+  @apply bg-slate-900 text-slate-100 rounded-lg p-3.5 overflow-x-auto text-xs my-3;
+}
+.prose-paper code {
+  @apply font-mono text-[13px] bg-slate-100 text-slate-800 px-1 py-0.5 rounded;
+}
+.prose-paper pre code {
+  @apply bg-transparent text-inherit p-0;
+}
+.prose-paper img {
+  @apply max-w-full rounded-lg border border-slate-200 shadow-sm mx-auto my-4 block;
+}
+.prose-paper blockquote {
+  @apply border-l-4 border-blue-400 bg-blue-50/60 pl-4 py-1.5 my-3 text-slate-700 rounded-r;
+}
+.prose-paper hr {
+  @apply my-6 border-slate-200;
+}

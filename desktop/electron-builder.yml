@@ -1,0 +1,37 @@
+appId: com.local.mathmodelstudio
+productName: MathModel Studio
+directories:
+  output: release
+files:
+  - main.js
+  - preload.js
+  - splash.html
+  - package.json
+  - assets/icon.png
+extraResources:
+  - from: ../frontend/dist
+    to: frontend-dist
+  - from: ../backend/app
+    to: backend/app
+  - from: ../backend/requirements.txt
+    to: backend/requirements.txt
+mac:
+  icon: assets/icon.png
+  category: public.app-category.education
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+  darkModeSupport: false
+  hardenedRuntime: false
+  identity: null
+dmg:
+  title: MathModel Studio
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications

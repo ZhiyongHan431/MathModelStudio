@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Electron
+node_modules/
+dist/
+dist-electron/
+release/
+*.dmg
+*.zip
+*.blockmap
+
+# Local runtime data
+data/
+workspaces/
+*.db
+*.sqlite3
+.env
+.DS_Store

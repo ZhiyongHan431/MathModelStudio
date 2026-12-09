@@ -1,0 +1,45 @@
+[project]
+name = "mathmodel-studio-backend"
+version = "0.1.0"
+description = "Local-first multi-agent mathematical modeling studio backend (direct LLM API, zero credits, zero Redis)."
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.12",
+    "pydantic>=2.9.0",
+    "aiosqlite>=0.20.0",
+    "httpx[socks]>=0.27.0",
+    "openai>=1.65.0",
+    "anthropic>=0.45.0",
+    "jupyter-client>=8.6.0",
+    "ipykernel>=6.29.0",
+    "nbformat>=5.10.0",
+    "numpy>=1.26.0",
+    "pandas>=2.2.0",
+    "scipy>=1.13.0",
+    "scikit-learn>=1.5.0",
+    "matplotlib>=3.9.0",
+    "seaborn>=0.13.0",
+    "statsmodels>=0.14.0",
+    "openpyxl>=3.1.0",
+    "python-docx>=1.1.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.7.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
