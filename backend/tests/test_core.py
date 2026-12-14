@@ -229,3 +229,43 @@ def test_fastapi_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         r_examples = client.get("/api/examples")
         assert r_examples.status_code == 200
         assert len(r_examples.json()) >= 3
+
+
+@pytest.mark.asyncio
+async def test_revision_snapshot_and_revert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MATHMODEL_DATA_DIR", str(tmp_path))
+    from app.agents.reviser import list_revision_snapshots, save_revision_snapshot
+    from app.db import db
+    from app.main import app
+
+    await db.init()
+    ws = tmp_path / "workspaces" / "rev_test"
+    ws.mkdir(parents=True, exist_ok=True)
+    orig_md = "# 测试标题\n\n## 摘要\n这是原始初稿内容。\n"
+    updated_md = "# 测试标题\n\n## 摘要\n这是经过对话修改后的精简摘要内容。\n"
+    (ws / "paper.md").write_text(updated_md, encoding="utf-8")
+    save_revision_snapshot(ws, orig_md)
+    assert len(list_revision_snapshots(ws)) == 1
+
+    await db.create_task(
+        task_id="rev_test",
+        title="测试标题",
+        problem_text="测试题",
+        template="cumcm",
+        language="zh",
+        output_format="typst_pdf",
+        enable_hil=False,
+        work_dir=str(ws),
+    )
+    await db.update_task("rev_test", status=TaskStatus.COMPLETED, stage="done", paper_markdown=updated_md)
+
+    with TestClient(app) as client:
+        detail = client.get("/api/tasks/rev_test").json()
+        assert detail["revision_count"] == 1
+
+        rev = client.post("/api/tasks/rev_test/revert")
+        assert rev.status_code == 200
+        data = rev.json()
+        assert data["revision_count"] == 0
+        assert "原始初稿内容" in data["paper_markdown"]
+        assert (ws / "paper.docx").exists()

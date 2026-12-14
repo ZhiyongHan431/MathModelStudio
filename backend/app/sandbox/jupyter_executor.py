@@ -145,9 +145,19 @@ class JupyterExecutor:
         self._km: KernelManager | None = None
         self._kc: Any = None
         self._known_images: set[str] = set()
-        self._nb = nbformat.v4.new_notebook()
         self._notebook_path = self.work_dir / "notebook.ipynb"
-        self._cell_count = 0
+        if self._notebook_path.exists():
+            try:
+                self._nb = nbformat.read(str(self._notebook_path), as_version=4)
+                self._cell_count = sum(
+                    1 for c in self._nb.cells if c.get("cell_type") == "code"
+                )
+            except Exception:
+                self._nb = nbformat.v4.new_notebook()
+                self._cell_count = 0
+        else:
+            self._nb = nbformat.v4.new_notebook()
+            self._cell_count = 0
 
     def _snapshot_images(self) -> set[str]:
         found: set[str] = set()

@@ -118,11 +118,34 @@ class TaskRunnerManager:
             hil_event=hil_event,
         )
 
-    async def _run_wrapper(self, task_id: str, workflow: MathModelWorkflow) -> None:
+    async def _run_wrapper(self, task_id: str, workflow: Any) -> None:
         try:
             await workflow.run()
         finally:
             self._handles.pop(task_id, None)
+
+    def start_revision(
+        self,
+        *,
+        task_id: str,
+        instruction: str,
+        api_settings: AppApiSettings,
+    ) -> None:
+        """在已有任务初稿基础上启动一轮异步对话修改。"""
+        from app.agents.reviser import RevisionWorkflow
+
+        cancel_event = asyncio.Event()
+        workflow = RevisionWorkflow(
+            task_id=task_id,
+            instruction=instruction,
+            api_settings=api_settings,
+            cancel_event=cancel_event,
+        )
+        task = asyncio.create_task(self._run_wrapper(task_id, workflow))
+        self._handles[task_id] = ActiveTaskHandle(
+            asyncio_task=task,
+            cancel_event=cancel_event,
+        )
 
     def cancel_task(self, task_id: str) -> bool:
         handle = self._handles.get(task_id)

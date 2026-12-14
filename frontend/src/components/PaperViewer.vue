@@ -10,10 +10,11 @@ const props = defineProps<{
   markdown: string;
   files: WorkspaceFile[];
   verifyReport?: VerifyReport | null;
+  cacheKey?: number;
 }>();
 
 const renderedHtml = computed(() =>
-  renderPaperMarkdown(props.markdown, props.taskId)
+  renderPaperMarkdown(props.markdown, props.taskId, props.cacheKey)
 );
 
 const paperExports = computed(() =>

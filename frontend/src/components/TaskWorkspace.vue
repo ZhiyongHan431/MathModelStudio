@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from "vue";
+import { ref, computed, watch, nextTick } from "vue";
 import {
   Square,
   FolderOpen,
@@ -12,6 +12,9 @@ import {
   PauseCircle,
   Cpu,
   AlertCircle,
+  Send,
+  RotateCcw,
+  Sparkles,
 } from "lucide-vue-next";
 import { useTasksStore } from "@/stores/tasks";
 import { buildApiUrl } from "@/api/client";
@@ -26,7 +29,33 @@ const editingHil = ref(false);
 const hilJsonText = ref("");
 const hilError = ref("");
 
+// 对话修改状态
+const revisionInput = ref("");
+const revisionError = ref("");
+const sendingRevision = ref(false);
+const reverting = ref(false);
+const timelineRef = ref<HTMLElement | null>(null);
+
+const quickPrompts = [
+  { label: "精简摘要", text: "请把摘要精简到 400 字以内，更加突出各子问题的模型方法和核心量化指标。" },
+  { label: "增强公式推导", text: "请补充并细化核心数学模型的公式推导过程，使每一步符号定义和推导衔接更严谨。" },
+  { label: "补充对比模型", text: "请调用 Python 补充一个对比模型（如随机森林或岭回归）进行定量对比，生成对比柱状图并把对比表格与分析写入论文。" },
+  { label: "美化重绘主图", text: "请重新绘制核心拟合图，增大标题和坐标轴字号，优化配色和图例排版，并确保论文正确展示新图。" },
+  { label: "扩展模型评价", text: "请丰富「模型评价与推广」章节，补充更具针对性的局限性分析、适用边界与工程推广建议。" },
+];
+
 const task = computed(() => tasksStore.activeTask!);
+
+const isTaskBusy = computed(
+  () =>
+    tasksStore.isRunning ||
+    task.value?.status === "running" ||
+    task.value?.status === "waiting_hil"
+);
+
+const canRevise = computed(
+  () => Boolean(tasksStore.livePaperMarkdown?.trim()) && !isTaskBusy.value
+);
 
 // 随阶段自动切换右侧最佳视图（用户仍可随时手动切回）
 watch(
@@ -49,7 +78,7 @@ const stages = [
 ];
 
 function stageIndex(key: string) {
-  if (key === "done") return stages.length;
+  if (key === "done" || key === "revision") return stages.length;
   return stages.findIndex((s) => s.key === key);
 }
 
@@ -61,6 +90,31 @@ const timelineEvents = computed(() =>
   tasksStore.events.filter(
     (e) => !["token_usage", "code_cell", "code_result"].includes(e.event_type)
   )
+);
+
+// 新消息到达时自动滚动到底部
+watch(
+  () => timelineEvents.value.length,
+  async () => {
+    await nextTick();
+    if (timelineRef.value) {
+      timelineRef.value.scrollTop = timelineRef.value.scrollHeight;
+    }
+  }
+);
+
+// 对话修改触发新代码单元时，切到 Notebook 方便观察；论文更新完成后切回论文预览
+watch(
+  () => tasksStore.events.length,
+  () => {
+    const last = tasksStore.events[tasksStore.events.length - 1];
+    if (!last) return;
+    if (last.stage === "revision" && last.event_type === "code_cell") {
+      activeTab.value = "notebook";
+    } else if (last.event_type === "paper_updated") {
+      activeTab.value = "paper";
+    }
+  }
 );
 
 function openHilEditor() {
@@ -77,6 +131,43 @@ async function submitEditedHil() {
     await tasksStore.submitHilDecision("edit", parsed, "用户已微调建模方案");
   } catch (e: any) {
     hilError.value = `JSON 格式有误：${e?.message}`;
+  }
+}
+
+async function handleSendRevision() {
+  const text = revisionInput.value.trim();
+  if (!text || !canRevise.value || sendingRevision.value) return;
+  revisionError.value = "";
+  sendingRevision.value = true;
+  try {
+    await tasksStore.sendRevision(text);
+    revisionInput.value = "";
+  } catch (e: any) {
+    revisionError.value = e?.message || "发送修改意见失败";
+  } finally {
+    sendingRevision.value = false;
+  }
+}
+
+function handleComposerKeydown(e: KeyboardEvent) {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    handleSendRevision();
+  }
+}
+
+async function handleRevert() {
+  if (reverting.value || isTaskBusy.value || tasksStore.revisionCount === 0) return;
+  if (!window.confirm("确定要撤回最近一次修改并恢复到上一版论文吗？")) return;
+  revisionError.value = "";
+  reverting.value = true;
+  try {
+    await tasksStore.revertRevision();
+    activeTab.value = "paper";
+  } catch (e: any) {
+    revisionError.value = e?.message || "撤回失败";
+  } finally {
+    reverting.value = false;
   }
 }
 </script>
@@ -101,15 +192,17 @@ async function submitEditedHil() {
             }"
           >
             {{
-              task.status === "running"
-                ? "执行中"
-                : task.status === "waiting_hil"
-                  ? "等待确认方案"
-                  : task.status === "completed"
-                    ? "已完成"
-                    : task.status === "failed"
-                      ? "执行失败"
-                      : "已停止"
+              task.status === "running" && task.stage === "revision"
+                ? "对话修改中"
+                : task.status === "running"
+                  ? "执行中"
+                  : task.status === "waiting_hil"
+                    ? "等待确认方案"
+                    : task.status === "completed"
+                      ? "已完成 · 可对话精修"
+                      : task.status === "failed"
+                        ? "执行失败"
+                        : "已停止"
             }}
           </span>
         </div>
@@ -135,6 +228,13 @@ async function submitEditedHil() {
               {{ s.label }}
             </span>
           </template>
+          <span
+            v-if="task.stage === 'revision' && task.status === 'running'"
+            class="text-[11px] px-2 py-0.5 rounded-md bg-indigo-600 text-white font-medium flex items-center gap-1"
+          >
+            <Loader2 class="w-3 h-3 animate-spin" />
+            对话精修
+          </span>
         </div>
       </div>
 
@@ -149,7 +249,7 @@ async function submitEditedHil() {
         </div>
 
         <button
-          v-if="tasksStore.isRunning || task.status === 'running' || task.status === 'waiting_hil'"
+          v-if="isTaskBusy"
           type="button"
           @click="tasksStore.cancelActiveTask()"
           class="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-medium flex items-center gap-1.5"
@@ -204,47 +304,117 @@ async function submitEditedHil() {
       </div>
     </div>
 
-    <!-- 主工作区：左侧进度日志 + 右侧多标签产物面板 -->
+    <!-- 主工作区：左侧实时日志+对话修改 + 右侧多标签产物面板 -->
     <div class="flex-1 flex min-h-0 overflow-hidden">
-      <!-- 左侧实时事件流 -->
-      <section class="w-[34%] min-w-[280px] max-w-[420px] border-r border-slate-200/80 flex flex-col bg-slate-50/50">
+      <!-- 左侧实时事件流与对话精修区 -->
+      <section class="w-[36%] min-w-[300px] max-w-[440px] border-r border-slate-200/80 flex flex-col bg-slate-50/50">
         <div class="px-4 py-2.5 border-b border-slate-200/70 text-xs font-semibold text-slate-600 flex items-center justify-between">
-          <span>执行动态</span>
-          <span
-            v-if="tasksStore.wsConnected"
-            class="text-[10px] text-emerald-600 flex items-center gap-1"
-          >
-            <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            实时连接
-          </span>
+          <span>执行动态与对话修改</span>
+          <div class="flex items-center gap-2">
+            <button
+              v-if="tasksStore.revisionCount > 0 && !isTaskBusy"
+              type="button"
+              :disabled="reverting"
+              @click="handleRevert"
+              class="text-[11px] font-medium text-slate-600 hover:text-blue-700 flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:border-blue-300 transition-colors"
+              title="撤回最近一次对话修改，恢复上一版论文并重新导出"
+            >
+              <RotateCcw class="w-3 h-3" />
+              撤回 (v{{ tasksStore.revisionCount }})
+            </button>
+            <span
+              v-if="tasksStore.wsConnected"
+              class="text-[10px] text-emerald-600 flex items-center gap-1"
+            >
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              实时连接
+            </span>
+          </div>
         </div>
 
-        <div class="flex-1 overflow-y-auto p-4 space-y-3">
+        <div ref="timelineRef" class="flex-1 overflow-y-auto p-4 space-y-3">
           <div
             v-for="ev in timelineEvents"
             :key="ev.id"
             class="rounded-xl p-3 text-xs border shadow-sm"
             :class="{
+              'bg-blue-600 border-blue-600 text-white ml-6': ev.event_type === 'user_revision',
+              'bg-indigo-50/90 border-indigo-200 text-indigo-950 mr-2': ev.event_type === 'revision_reply' || ev.event_type === 'paper_updated',
               'bg-blue-50/80 border-blue-200 text-blue-900': ev.event_type === 'stage',
               'bg-rose-50 border-rose-200 text-rose-900': ev.event_type === 'error',
               'bg-emerald-50/80 border-emerald-200 text-emerald-900': ev.event_type === 'done' || ev.event_type === 'verify',
-              'bg-white border-slate-200/80 text-slate-700': !['stage', 'error', 'done', 'verify'].includes(ev.event_type),
+              'bg-white border-slate-200/80 text-slate-700': !['user_revision', 'revision_reply', 'paper_updated', 'stage', 'error', 'done', 'verify'].includes(ev.event_type),
             }"
           >
             <div class="font-semibold flex items-center justify-between gap-2">
               <span class="flex items-center gap-1.5">
                 <AlertCircle v-if="ev.event_type === 'error'" class="w-3.5 h-3.5 text-rose-600" />
+                <Sparkles
+                  v-else-if="ev.event_type === 'revision_reply' || ev.event_type === 'paper_updated'"
+                  class="w-3.5 h-3.5 text-indigo-600"
+                />
                 {{ ev.title || ev.event_type }}
               </span>
               <span class="text-[10px] opacity-60 uppercase">{{ ev.agent }}</span>
             </div>
             <p
               v-if="ev.content"
-              class="mt-1.5 whitespace-pre-wrap leading-relaxed opacity-90 line-clamp-6"
+              class="mt-1.5 whitespace-pre-wrap leading-relaxed"
+              :class="
+                ['user_revision', 'revision_reply', 'paper_updated'].includes(ev.event_type)
+                  ? ''
+                  : 'opacity-90 line-clamp-6'
+              "
             >
               {{ ev.content }}
             </p>
           </div>
+        </div>
+
+        <!-- 底部多轮对话修改输入框（初稿生成后自动激活） -->
+        <div
+          v-if="tasksStore.livePaperMarkdown"
+          class="p-3 border-t border-slate-200/80 bg-white space-y-2"
+        >
+          <!-- 快捷精修建议 -->
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="qp in quickPrompts"
+              :key="qp.label"
+              type="button"
+              :disabled="!canRevise"
+              @click="revisionInput = qp.text"
+              class="text-[10.5px] px-2 py-0.5 rounded-full bg-slate-100 hover:bg-blue-50 hover:text-blue-700 text-slate-600 border border-slate-200/80 transition-colors disabled:opacity-40"
+            >
+              {{ qp.label }}
+            </button>
+          </div>
+
+          <div class="relative flex items-end gap-2">
+            <textarea
+              v-model="revisionInput"
+              rows="2"
+              :disabled="!canRevise"
+              @keydown="handleComposerKeydown"
+              placeholder="继续对话修改初稿：改摘要、补公式、重画图、加对比模型…（Enter 发送，Shift+Enter 换行）"
+              class="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 resize-none disabled:bg-slate-50 disabled:text-slate-400"
+            />
+            <button
+              type="button"
+              :disabled="!canRevise || !revisionInput.trim() || sendingRevision"
+              @click="handleSendRevision"
+              class="shrink-0 h-9 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-xs font-medium flex items-center gap-1 shadow-sm disabled:opacity-40 transition-colors"
+              title="发送修改意见"
+            >
+              <Loader2 v-if="sendingRevision || (isTaskBusy && task.stage === 'revision')" class="w-3.5 h-3.5 animate-spin" />
+              <Send v-else class="w-3.5 h-3.5" />
+              发送
+            </button>
+          </div>
+
+          <p v-if="revisionError" class="text-[11px] text-rose-600">
+            {{ revisionError }}
+          </p>
         </div>
       </section>
 
@@ -375,6 +545,7 @@ async function submitEditedHil() {
             :markdown="tasksStore.livePaperMarkdown"
             :files="tasksStore.files"
             :verify-report="task.verify_report"
+            :cache-key="tasksStore.paperVersion"
           />
         </div>
       </section>

@@ -5,7 +5,11 @@ import { buildApiUrl } from "@/api/client";
 /**
  * 将包含 LaTeX 数学公式与相对图片路径的 Markdown 渲染为安全美观的 HTML。
  */
-export function renderPaperMarkdown(markdown: string, taskId?: string): string {
+export function renderPaperMarkdown(
+  markdown: string,
+  taskId?: string,
+  cacheKey?: number
+): string {
   if (!markdown) return "";
 
   const mathPlaceholders: string[] = [];
@@ -46,13 +50,16 @@ export function renderPaperMarkdown(markdown: string, taskId?: string): string {
   // 还原代码块
   text = text.replace(/@@CODE_FENCE_(\d+)@@/g, (_, i) => codePlaceholders[Number(i)]);
 
-  // 重写相对图片路径为后端真实静态资源地址
+  // 重写相对图片路径为后端真实静态资源地址（带版本号参数，确保重绘图表立即刷新）
   if (taskId) {
+    const suffix = cacheKey ? `?v=${cacheKey}` : "";
     text = text.replace(
       /!\[([^\]]*)\]\((?!https?:\/\/|data:)([^)]+)\)/g,
       (_, alt, relPath) => {
         const cleanRel = String(relPath).trim().replace(/^\.\//, "");
-        const url = buildApiUrl(`/api/tasks/${taskId}/files/raw/${cleanRel}`);
+        const url = buildApiUrl(
+          `/api/tasks/${taskId}/files/raw/${cleanRel}${suffix}`
+        );
         return `![${alt}](${url})`;
       }
     );

@@ -18,6 +18,8 @@ export const useTasksStore = defineStore("tasks", () => {
   const files = ref<WorkspaceFile[]>([]);
   const wsConnected = ref(false);
   const isRunning = ref(false);
+  const revisionCount = ref(0);
+  const paperVersion = ref(Date.now());
 
   let ws: WebSocket | null = null;
   let reconnectTimer: number | null = null;
@@ -87,10 +89,13 @@ export const useTasksStore = defineStore("tasks", () => {
       task: TaskDetail;
       events: TaskEvent[];
       is_running: boolean;
+      revision_count?: number;
     }>(`/api/tasks/${taskId}`);
     activeTask.value = data.task;
     events.value = data.events;
     isRunning.value = data.is_running;
+    revisionCount.value = data.revision_count || 0;
+    paperVersion.value = Date.now();
     await refreshFiles(taskId);
 
     if (
@@ -143,8 +148,21 @@ export const useTasksStore = defineStore("tasks", () => {
               ev.payload.completion_tokens || 0;
           } else if (ev.event_type === "verify" && ev.payload?.report) {
             activeTask.value.verify_report = ev.payload.report;
+          } else if (ev.event_type === "paper_updated") {
+            if (ev.payload?.paper_markdown) {
+              activeTask.value.paper_markdown = ev.payload.paper_markdown;
+            }
+            if (ev.payload?.report) {
+              activeTask.value.verify_report = ev.payload.report;
+            }
+            if (typeof ev.payload?.revision_count === "number") {
+              revisionCount.value = ev.payload.revision_count;
+            }
+            paperVersion.value = Date.now();
+            await refreshFiles(taskId);
           } else if (ev.event_type === "code_result") {
             if (ev.payload?.created_files?.length) {
+              paperVersion.value = Date.now();
               refreshFiles(taskId);
             }
           } else if (ev.event_type === "done" || ev.event_type === "error") {
@@ -152,8 +170,13 @@ export const useTasksStore = defineStore("tasks", () => {
             const latest = await apiRequest<{
               task: TaskDetail;
               is_running: boolean;
+              revision_count?: number;
             }>(`/api/tasks/${taskId}`);
             activeTask.value = latest.task;
+            if (typeof latest.revision_count === "number") {
+              revisionCount.value = latest.revision_count;
+            }
+            paperVersion.value = Date.now();
             await refreshFiles(taskId);
             await loadTasks();
             disconnectWs();
@@ -238,6 +261,40 @@ export const useTasksStore = defineStore("tasks", () => {
     }
   }
 
+  async function sendRevision(instruction: string) {
+    if (!activeTaskId.value || !instruction.trim()) return;
+    const taskId = activeTaskId.value;
+    await apiRequest(`/api/tasks/${taskId}/revise`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction: instruction.trim() }),
+    });
+    isRunning.value = true;
+    if (activeTask.value) {
+      activeTask.value.status = "running";
+      activeTask.value.stage = "revision";
+    }
+    connectWs(taskId);
+  }
+
+  async function revertRevision() {
+    if (!activeTaskId.value) return;
+    const taskId = activeTaskId.value;
+    const res = await apiRequest<{
+      ok: boolean;
+      paper_markdown: string;
+      verify_report: any;
+      revision_count: number;
+    }>(`/api/tasks/${taskId}/revert`, { method: "POST" });
+    if (activeTask.value) {
+      activeTask.value.paper_markdown = res.paper_markdown;
+      activeTask.value.verify_report = res.verify_report;
+    }
+    revisionCount.value = res.revision_count;
+    paperVersion.value = Date.now();
+    await openTask(taskId);
+  }
+
   async function deleteTask(taskId: string) {
     await apiRequest(`/api/tasks/${taskId}`, { method: "DELETE" });
     if (activeTaskId.value === taskId) {
@@ -267,6 +324,8 @@ export const useTasksStore = defineStore("tasks", () => {
     files,
     wsConnected,
     isRunning,
+    revisionCount,
+    paperVersion,
     codeCells,
     writerSections,
     livePaperMarkdown,
@@ -277,6 +336,8 @@ export const useTasksStore = defineStore("tasks", () => {
     createTask,
     cancelActiveTask,
     submitHilDecision,
+    sendRevision,
+    revertRevision,
     deleteTask,
     startNewTaskView,
   };

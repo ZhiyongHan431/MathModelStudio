@@ -10,11 +10,14 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
+from app.agents.reviser import list_revision_snapshots, recompile_and_verify
 from app.agents.workflow import task_runner
 from app.config import get_workspaces_dir
 from app.db import db
+from app.event_bus import event_bus
 from app.schemas import (
     HILDecisionRequest,
+    RevisionRequest,
     TaskCreateResponse,
     TaskDetail,
     TaskEvent,
@@ -96,10 +99,12 @@ async def get_task_detail(task_id: str) -> dict[str, Any]:
     if not detail:
         raise HTTPException(status_code=404, detail="任务不存在")
     events: list[TaskEvent] = await db.get_events(task_id)
+    rev_count = len(list_revision_snapshots(Path(detail.work_dir)))
     return {
         "task": detail.model_dump(),
         "events": [e.model_dump() for e in events],
         "is_running": task_runner.is_running(task_id),
+        "revision_count": rev_count,
     }
 
 
@@ -190,6 +195,85 @@ async def submit_hil(task_id: str, decision: HILDecisionRequest) -> dict[str, An
     if not ok:
         raise HTTPException(status_code=400, detail="当前任务未处于等待确认状态")
     return {"ok": True, "action": decision.action}
+
+
+@router.post("/tasks/{task_id}/revise")
+async def revise_task(task_id: str, payload: RevisionRequest) -> dict[str, Any]:
+    """在初稿基础上发起一轮自然语言对话修改（支持改文与重跑代码/图表）。"""
+    task = await db.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task_runner.is_running(task_id):
+        raise HTTPException(status_code=409, detail="当前任务正在执行或修改中，请稍候")
+
+    work_dir = Path(task.work_dir)
+    if not task.paper_markdown.strip() and not (work_dir / "paper.md").exists():
+        raise HTTPException(status_code=400, detail="该任务尚未生成论文初稿，暂无法修改")
+
+    api_settings = await db.get_settings()
+    cfg = api_settings.get_role_config("writer")
+    if not cfg.model.strip():
+        raise HTTPException(status_code=400, detail="尚未配置大模型，请先在「API 设置」中配置")
+    if not cfg.api_key.strip() and not (
+        "localhost" in cfg.base_url or "127.0.0.1" in cfg.base_url
+    ):
+        raise HTTPException(status_code=400, detail="尚未填写 API Key，请先在「API 设置」中配置")
+
+    task_runner.start_revision(
+        task_id=task_id,
+        instruction=payload.instruction,
+        api_settings=api_settings,
+    )
+    return {"ok": True, "task_id": task_id, "status": TaskStatus.RUNNING.value}
+
+
+@router.post("/tasks/{task_id}/revert")
+async def revert_task_revision(task_id: str) -> dict[str, Any]:
+    """撤回最近一次对话修改，恢复到上一版论文快照并自动重导出 Word/PDF/LaTeX。"""
+    task = await db.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task_runner.is_running(task_id):
+        raise HTTPException(status_code=409, detail="请先等待或停止当前修改任务")
+
+    work_dir = Path(task.work_dir).resolve()
+    snapshots = list_revision_snapshots(work_dir)
+    if not snapshots:
+        raise HTTPException(status_code=400, detail="暂无可撤回的历史版本")
+
+    latest_snap = snapshots[-1]
+    prev_md = latest_snap.read_text(encoding="utf-8")
+    latest_snap.unlink(missing_ok=True)
+    remaining = len(snapshots) - 1
+
+    report, export_msg = await recompile_and_verify(
+        task_id=task_id,
+        work_dir=work_dir,
+        paper_md=prev_md,
+        title=task.title,
+        language=task.language,
+    )
+    await event_bus.publish(
+        TaskEvent(
+            task_id=task_id,
+            event_type="paper_updated",
+            agent="reviser",
+            stage="done",
+            title="已撤回至上一版本",
+            content=f"已恢复上一版论文内容。{export_msg}",
+            payload={
+                "paper_markdown": prev_md,
+                "report": report,
+                "revision_count": remaining,
+            },
+        )
+    )
+    return {
+        "ok": True,
+        "paper_markdown": prev_md,
+        "verify_report": report,
+        "revision_count": remaining,
+    }
 
 
 @router.delete("/tasks/{task_id}")

@@ -179,6 +179,12 @@ class HILDecisionRequest(BaseModel):
     feedback: str = ""
 
 
+class RevisionRequest(BaseModel):
+    """初稿完成后的对话修改请求。"""
+
+    instruction: str = Field(..., min_length=1, description="用户提出的自然语言修改意见")
+
+
 class EnvItemStatus(BaseModel):
     """单项运行环境检查结果。"""
 
