@@ -1,4 +1,4 @@
-name: Build macOS DMG
+name: Build Desktop Installers (macOS & Windows)
 
 on:
   workflow_dispatch:
@@ -107,24 +107,116 @@ jobs:
 
           ls -lh release/dmg/
 
-      - name: Upload DMG Artifacts
+      - name: Upload macOS DMG Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: MathModelStudio-macOS-DMG
           path: desktop/release/dmg/*.dmg
 
-      - name: Publish GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Frontend
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm install
+
+      - name: Download bundled uv.exe and typst.exe (Windows x64)
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "bundled-bin") { Remove-Item -Recurse -Force "bundled-bin" }
+          New-Item -ItemType Directory -Force -Path "bundled-bin" | Out-Null
+
+          $dlDir = Join-Path $env:RUNNER_TEMP "dl-bins"
+          if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+
+          Write-Host "Downloading uv for x86_64-pc-windows-msvc..."
+          curl.exe -fSL "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip" -o "$dlDir\uv.zip"
+          Expand-Archive -Path "$dlDir\uv.zip" -DestinationPath "$dlDir\uv" -Force
+          $uvExe = Get-ChildItem -Path "$dlDir\uv" -Recurse -Filter "uv.exe" | Select-Object -First 1
+          if (-not $uvExe) { throw "uv.exe not found in archive" }
+          Copy-Item $uvExe.FullName "bundled-bin\uv.exe"
+
+          Write-Host "Downloading typst for x86_64-pc-windows-msvc..."
+          curl.exe -fSL "https://github.com/typst/typst/releases/latest/download/typst-x86_64-pc-windows-msvc.zip" -o "$dlDir\typst.zip"
+          Expand-Archive -Path "$dlDir\typst.zip" -DestinationPath "$dlDir\typst" -Force
+          $typstExe = Get-ChildItem -Path "$dlDir\typst" -Recurse -Filter "typst.exe" | Select-Object -First 1
+          if (-not $typstExe) { throw "typst.exe not found in archive" }
+          Copy-Item $typstExe.FullName "bundled-bin\typst.exe"
+
+          Get-ChildItem "bundled-bin" | Format-Table Name, Length
+
+      - name: Build Windows NSIS Setup (.exe)
+        working-directory: desktop
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          npx electron-builder --win nsis --x64 --config electron-builder.yml
+          Get-ChildItem "release\*.exe" | Format-Table Name, Length
+
+      - name: Upload Windows Setup Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MathModelStudio-Windows-Setup
+          path: desktop/release/*.exe
+
+  publish-release:
+    needs: [build-mac, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets/
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: "MathModel Studio ${{ github.ref_name }}"
           body: |
-            ### macOS 零依赖一键安装包（内置 uv 自动配置 Python 3.12 + 内置 Typst 秒级编译 PDF）
-            - **Apple Silicon (M1 / M2 / M3 / M4)**：下载 `*-arm64.dmg`
-            - **Intel 芯片 Mac**：下载 `*-x64.dmg`
+            ### 零依赖一键安装包（内置 `uv` 自动配置 Python 3.12 + 内置 `Typst` 秒级编译 PDF）
 
-            **零环境准备**：无需手动安装 Homebrew、Python 或 Typst！下载双击 `.dmg` 拖入「应用程序」后，若 macOS 首次拦截未签名应用，在终端运行一行放行即可：
-            ```bash
-            xattr -cr "/Applications/MathModel Studio.app"
-            ```
-          files: desktop/release/dmg/*.dmg
+            - **Windows 64 位**：下载 `MathModelStudio-*-Setup-x64.exe`
+            - **macOS Apple Silicon (M1 / M2 / M3 / M4)**：下载 `MathModelStudio-*-arm64.dmg`
+            - **macOS Intel 芯片**：下载 `MathModelStudio-*-x64.dmg`
+
+            ---
+
+            #### Windows 安装说明
+            1. 双击 `.exe` 按向导完成安装（支持自定义安装目录，自动创建桌面快捷方式）。
+            2. 个人未签名安装包首次运行若弹出 Windows SmartScreen 蓝色提示框，点击 **「更多信息」→「仍要运行」** 即可。
+            3. 无需提前安装 Python 或 Typst，首次启动会自动配置隔离科学计算环境。
+
+            #### macOS 安装说明
+            1. 双击 `.dmg` 将 `MathModel Studio.app` 拖入「应用程序」文件夹。
+            2. 若首次启动被系统安全提示拦截，打开「终端」运行一行放行即可：
+               ```bash
+               xattr -cr "/Applications/MathModel Studio.app"
+               ```
+
+            #### 卸载更新不丢历史记录
+            - 所有历史会话、论文产物与 API 配置默认保存在用户「文档」目录（macOS：`~/Documents/MathModelStudio`；Windows：`文档\MathModelStudio`），卸载旧版后安装新版会自动继承全部历史记录。
+            - 同时支持左下角 **「数据备份与迁移」** 一键导出 / 导入整库 ZIP（含跨电脑 / macOS↔Windows 迁移）。
+          files: release-assets/*

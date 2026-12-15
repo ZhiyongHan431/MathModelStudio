@@ -5,6 +5,13 @@ const fs = require("node:fs");
 const net = require("node:net");
 const { spawn, execFileSync } = require("node:child_process");
 
+const IS_WIN = process.platform === "win32";
+const IS_MAC = process.platform === "darwin";
+
+if (IS_WIN) {
+  app.setAppUserModelId("com.local.mathmodelstudio");
+}
+
 let mainWindow = null;
 let splashWindow = null;
 let backendProcess = null;
@@ -12,6 +19,12 @@ let backendExited = true;
 let backendExitInfo = "";
 let backendUrl = "http://127.0.0.1:8000";
 let isQuitting = false;
+
+function getVenvPythonPath(venvDir) {
+  return IS_WIN
+    ? path.join(venvDir, "Scripts", "python.exe")
+    : path.join(venvDir, "bin", "python");
+}
 
 function getPaths() {
   const isPackaged = app.isPackaged;
@@ -25,24 +38,26 @@ function getPaths() {
     ? path.join(process.resourcesPath, "bin")
     : path.resolve(__dirname, "bundled-bin");
 
-  // 1. Python 虚拟环境与 uv 缓存放在 Application Support（无空格，且不污染用户文稿目录）
-  const runtimeDir = path.join(app.getPath("appData"), "MathModelStudio", "runtime");
+  // 1. Python 虚拟环境与 uv 缓存放在本机应用运行目录（无空格，且不污染用户的“文稿/文档”）
+  const runtimeBase = IS_WIN
+    ? process.env.LOCALAPPDATA || app.getPath("appData")
+    : app.getPath("appData");
+  const runtimeDir = path.join(runtimeBase, "MathModelStudio", "runtime");
   fs.mkdirSync(runtimeDir, { recursive: true });
 
-  // 2. 用户历史会话数据库与论文产物优先存放在 ~/Documents/MathModelStudio（彻底防卸载误删）
+  // 2. 历史会话数据库与论文/图表优先存在 ~/Documents/MathModelStudio（卸载/重装不丢失）
   let userDataDir = path.join(app.getPath("documents"), "MathModelStudio");
   try {
     fs.mkdirSync(userDataDir, { recursive: true });
-    // 探测可写性（若用户在 macOS 权限弹窗点了不允许，自动安全回退到 Application Support）
     const probe = path.join(userDataDir, ".write_test");
     fs.writeFileSync(probe, "ok");
     fs.unlinkSync(probe);
   } catch {
-    userDataDir = path.join(app.getPath("appData"), "MathModelStudio", "data");
+    userDataDir = path.join(runtimeBase, "MathModelStudio", "data");
     fs.mkdirSync(userDataDir, { recursive: true });
   }
 
-  // 3. 自动平滑迁移旧版本（v0.1.x / v0.2.0 / v0.2.1）的数据库与历史工作区到新目录
+  // 3. 自动平滑迁移旧版本数据库与工作区到新目录
   const newDb = path.join(userDataDir, "mathmodel_studio.db");
   if (!fs.existsSync(newDb)) {
     const legacyCandidates = [
@@ -77,23 +92,38 @@ function getPaths() {
 }
 
 function buildRuntimeEnv(bundledBinDir, extra = {}) {
-  const home = process.env.HOME || "";
-  const extraPaths = [
-    bundledBinDir,
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    `${home}/.local/bin`,
-    `${home}/miniconda3/bin`,
-    `${home}/anaconda3/bin`,
-    "/opt/anaconda3/bin",
-    `${home}/miniforge3/bin`,
-    `${home}/.pyenv/shims`,
-  ].filter(Boolean);
-  return {
-    ...process.env,
-    PATH: `${extraPaths.join(":")}:${process.env.PATH || ""}`,
-    ...extra,
-  };
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const extraPaths = IS_WIN
+    ? [
+        bundledBinDir,
+        path.join(home, ".local", "bin"),
+        path.join(home, ".cargo", "bin"),
+        path.join(process.env.LOCALAPPDATA || "", "Programs", "Python", "Python312"),
+        path.join(process.env.LOCALAPPDATA || "", "Programs", "Python", "Python312", "Scripts"),
+      ].filter(Boolean)
+    : [
+        bundledBinDir,
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        `${home}/.local/bin`,
+        `${home}/miniconda3/bin`,
+        `${home}/anaconda3/bin`,
+        "/opt/anaconda3/bin",
+        `${home}/miniforge3/bin`,
+        `${home}/.pyenv/shims`,
+      ].filter(Boolean);
+
+  const env = { ...process.env, ...extra };
+  let existingPath = "";
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === "path") {
+      if (!existingPath && env[key]) existingPath = env[key];
+      delete env[key];
+    }
+  }
+  const mergedPath = [...extraPaths, existingPath].filter(Boolean).join(path.delimiter);
+  env[IS_WIN ? "Path" : "PATH"] = mergedPath;
+  return env;
 }
 
 function updateSplashStatus(msg) {
@@ -104,9 +134,9 @@ function updateSplashStatus(msg) {
   }
 }
 
-function setupMacMenu() {
+function setupAppMenu() {
   const template = [
-    ...(process.platform === "darwin" ? [{ role: "appMenu" }] : []),
+    ...(IS_MAC ? [{ role: "appMenu" }] : []),
     { role: "fileMenu" },
     { role: "editMenu" },
     { role: "viewMenu" },
@@ -130,6 +160,7 @@ function runCommandAsync(cmd, args, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       ...options,
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stderrBuf = "";
@@ -147,25 +178,34 @@ function runCommandAsync(cmd, args, options = {}) {
 }
 
 function findUvBinary(bundledBinDir) {
-  const home = process.env.HOME || "";
-  const candidates = [
-    path.join(bundledBinDir, "uv"),
-    "/opt/homebrew/bin/uv",
-    "/usr/local/bin/uv",
-    `${home}/.local/bin/uv`,
-    "uv",
-  ];
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const uvName = IS_WIN ? "uv.exe" : "uv";
+  const candidates = IS_WIN
+    ? [
+        path.join(bundledBinDir, uvName),
+        path.join(home, ".local", "bin", uvName),
+        path.join(home, ".cargo", "bin", uvName),
+        uvName,
+      ]
+    : [
+        path.join(bundledBinDir, uvName),
+        "/opt/homebrew/bin/uv",
+        "/usr/local/bin/uv",
+        `${home}/.local/bin/uv`,
+        uvName,
+      ];
+
   for (const uvBin of candidates) {
     try {
       if (uvBin.includes(path.sep) && !fs.existsSync(uvBin)) continue;
-      if (uvBin.startsWith(bundledBinDir)) {
+      if (!IS_WIN && uvBin.startsWith(bundledBinDir)) {
         try {
           fs.chmodSync(uvBin, 0o755);
         } catch {
-          // read-only app bundle is fine if already +x
+          // ignore read-only bundle
         }
       }
-      execFileSync(uvBin, ["--version"], { stdio: "ignore" });
+      execFileSync(uvBin, ["--version"], { stdio: "ignore", windowsHide: true });
       return uvBin;
     } catch {
       // try next
@@ -175,7 +215,7 @@ function findUvBinary(bundledBinDir) {
 }
 
 function hasXcodeClt() {
-  if (process.platform !== "darwin") return true;
+  if (!IS_MAC) return true;
   try {
     execFileSync("xcode-select", ["-p"], { stdio: "ignore" });
     return true;
@@ -185,39 +225,58 @@ function hasXcodeClt() {
 }
 
 function findSystemPython() {
-  const home = process.env.HOME || "";
-  const candidates = [
-    process.env.MATHMODEL_PYTHON,
-    "/opt/homebrew/bin/python3.13",
-    "/opt/homebrew/bin/python3.12",
-    "/opt/homebrew/bin/python3.11",
-    "/opt/homebrew/bin/python3.10",
-    "/opt/homebrew/bin/python3",
-    "/usr/local/bin/python3.13",
-    "/usr/local/bin/python3.12",
-    "/usr/local/bin/python3.11",
-    "/usr/local/bin/python3.10",
-    "/usr/local/bin/python3",
-    "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
-    "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
-    "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3",
-    "/Library/Frameworks/Python.framework/Versions/3.10/bin/python3",
-    `${home}/miniconda3/bin/python3`,
-    `${home}/anaconda3/bin/python3`,
-    "/opt/anaconda3/bin/python3",
-    `${home}/miniforge3/bin/python3`,
-    `${home}/mambaforge/bin/python3`,
-    `${home}/.pyenv/shims/python3`,
-    ...(hasXcodeClt() ? ["/usr/bin/python3"] : []),
-  ].filter(Boolean);
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const localAppData = process.env.LOCALAPPDATA || "";
+  const candidates = IS_WIN
+    ? [
+        process.env.MATHMODEL_PYTHON,
+        path.join(localAppData, "Programs", "Python", "Python313", "python.exe"),
+        path.join(localAppData, "Programs", "Python", "Python312", "python.exe"),
+        path.join(localAppData, "Programs", "Python", "Python311", "python.exe"),
+        path.join(localAppData, "Programs", "Python", "Python310", "python.exe"),
+        path.join(home, "miniconda3", "python.exe"),
+        path.join(home, "anaconda3", "python.exe"),
+        "C:\\ProgramData\\miniconda3\\python.exe",
+        "C:\\ProgramData\\anaconda3\\python.exe",
+        "python.exe",
+      ].filter(Boolean)
+    : [
+        process.env.MATHMODEL_PYTHON,
+        "/opt/homebrew/bin/python3.13",
+        "/opt/homebrew/bin/python3.12",
+        "/opt/homebrew/bin/python3.11",
+        "/opt/homebrew/bin/python3.10",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3.13",
+        "/usr/local/bin/python3.12",
+        "/usr/local/bin/python3.11",
+        "/usr/local/bin/python3.10",
+        "/usr/local/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/3.10/bin/python3",
+        `${home}/miniconda3/bin/python3`,
+        `${home}/anaconda3/bin/python3`,
+        "/opt/anaconda3/bin/python3",
+        `${home}/miniforge3/bin/python3`,
+        `${home}/mambaforge/bin/python3`,
+        `${home}/.pyenv/shims/python3`,
+        ...(hasXcodeClt() ? ["/usr/bin/python3"] : []),
+      ].filter(Boolean);
 
   for (const bin of candidates) {
     try {
       if (bin.includes(path.sep) && !fs.existsSync(bin)) continue;
-      const ver = execFileSync(bin, ["-c", "import sys; print(sys.version_info >= (3, 10))"], {
-        encoding: "utf-8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
+      const ver = execFileSync(
+        bin,
+        ["-c", "import sys; print(sys.version_info >= (3, 10))"],
+        {
+          encoding: "utf-8",
+          stdio: ["ignore", "pipe", "ignore"],
+          windowsHide: true,
+        }
+      ).trim();
       if (ver === "True") return bin;
     } catch {
       // try next candidate
@@ -231,14 +290,14 @@ function computeReqHash(reqFile) {
   return crypto.createHash("sha256").update(content).digest("hex").slice(0, 12);
 }
 
-async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
-  const devVenvPython = path.join(backendDir, ".venv", "bin", "python");
+async function ensurePythonVenv(backendDir, bundledBinDir, runtimeDir) {
+  const devVenvPython = getVenvPythonPath(path.join(backendDir, ".venv"));
   if (!app.isPackaged && fs.existsSync(devVenvPython)) {
     return devVenvPython;
   }
 
-  const venvDir = path.join(appDataDir, "venv");
-  const venvPython = path.join(venvDir, "bin", "python");
+  const venvDir = path.join(runtimeDir, "venv");
+  const venvPython = getVenvPythonPath(venvDir);
   const reqFile = path.join(backendDir, "requirements.txt");
   const reqHash = computeReqHash(reqFile);
   const stampFile = path.join(venvDir, `.installed_${reqHash}`);
@@ -247,8 +306,8 @@ async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
     return venvPython;
   }
 
-  const uvPythonDir = path.join(appDataDir, "uv-python");
-  const uvCacheDir = path.join(appDataDir, "uv-cache");
+  const uvPythonDir = path.join(runtimeDir, "uv-python");
+  const uvCacheDir = path.join(runtimeDir, "uv-cache");
   const env = buildRuntimeEnv(bundledBinDir, {
     UV_PYTHON_INSTALL_DIR: uvPythonDir,
     UV_CACHE_DIR: uvCacheDir,
@@ -262,7 +321,6 @@ async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
       try {
         await runCommandAsync(uvBin, ["venv", "--python", "3.12", venvDir], { env });
       } catch (uvVenvErr) {
-        // 国内网络下载独立 Python 失败时自动回退到本机已安装的 Python 3.10+
         const sysPy = findSystemPython();
         if (!sysPy) {
           throw new Error(
@@ -305,7 +363,7 @@ async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
   const sysPy = findSystemPython();
   if (!sysPy) {
     throw new Error(
-      "未检测到内置 uv 或本机 Python 3.10+。请安装 Python 3.12（https://www.python.org/downloads/macos/）后重试。"
+      "未检测到内置 uv 或本机 Python 3.10+。请安装 Python 3.12（https://www.python.org/downloads/）后重试。"
     );
   }
 
@@ -322,7 +380,7 @@ async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
   return venvPython;
 }
 
-async function waitForHealth(url, timeoutMs = 40000) {
+async function waitForHealth(url, timeoutMs = 45000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (backendExited) {
@@ -351,6 +409,7 @@ async function startBackend() {
     MATHMODEL_DATA_DIR: userDataDir,
     MATHMODEL_FRONTEND_DIST: frontendDist,
     PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
   });
 
   let stderrTail = "";
@@ -371,6 +430,7 @@ async function startBackend() {
     {
       cwd: backendDir,
       env,
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     }
   );
@@ -387,9 +447,9 @@ async function startBackend() {
     backendProcess = null;
   });
 
-  const healthy = await waitForHealth(backendUrl, 40000);
+  const healthy = await waitForHealth(backendUrl, 45000);
   if (!healthy) {
-    throw new Error(`本地 Python 后端未能在 40 秒内启动就绪。\n${stderrTail}`);
+    throw new Error(`本地 Python 后端未能在 45 秒内启动就绪。\n${stderrTail}`);
   }
 }
 
@@ -400,6 +460,26 @@ function stopBackendGracefully() {
       return;
     }
     const proc = backendProcess;
+    const pid = proc.pid;
+
+    if (IS_WIN && pid) {
+      // Windows 使用 taskkill /T /F 整棵树终止后端与子 Jupyter 内核进程
+      try {
+        execFileSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+      } catch {
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+      }
+      resolve();
+      return;
+    }
+
     const timer = setTimeout(() => {
       if (!backendExited) {
         try {
@@ -431,6 +511,7 @@ function createSplashWindow() {
     frame: false,
     resizable: false,
     center: true,
+    icon: path.join(__dirname, "assets", IS_WIN ? "icon.ico" : "icon.png"),
     backgroundColor: "#f8fafc",
     webPreferences: {
       nodeIntegration: false,
@@ -447,9 +528,10 @@ function createMainWindow() {
     minWidth: 1040,
     minHeight: 680,
     title: "MathModel Studio",
-    icon: path.join(__dirname, "assets", "icon.png"),
-    titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
-    trafficLightPosition: { x: 14, y: 12 },
+    icon: path.join(__dirname, "assets", IS_WIN ? "icon.ico" : "icon.png"),
+    autoHideMenuBar: IS_WIN,
+    titleBarStyle: IS_MAC ? "hiddenInset" : "default",
+    ...(IS_MAC ? { trafficLightPosition: { x: 14, y: 12 } } : {}),
     backgroundColor: "#f8fafc",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -461,7 +543,6 @@ function createMainWindow() {
   const devUrl = process.env.ELECTRON_DEV_URL;
   const targetUrl = devUrl || backendUrl;
 
-  // 拦截新窗口打开请求：外链交由系统浏览器，禁止弹出空白孤立 Electron 窗口
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) {
       if (url.startsWith(backendUrl)) {
@@ -473,7 +554,6 @@ function createMainWindow() {
     return { action: "deny" };
   });
 
-  // 防止拖拽文件或点击外部链接导致主窗口跳离本地应用
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (!url.startsWith(targetUrl) && !url.startsWith(backendUrl)) {
       event.preventDefault();
@@ -503,7 +583,7 @@ ipcMain.handle("open-external", async (_evt, url) => {
 });
 
 app.whenReady().then(async () => {
-  setupMacMenu();
+  setupAppMenu();
   createSplashWindow();
   try {
     await startBackend();
@@ -555,7 +635,7 @@ app.on("before-quit", (event) => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
+  if (!IS_MAC) {
     app.quit();
   }
 });

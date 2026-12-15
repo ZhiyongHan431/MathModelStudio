@@ -29,7 +29,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="MathModel Studio API",
-    version="0.2.2",
+    version="0.3.0",
     description="本地优先的数学建模多 Agent 软件后端（无积分、直连大模型 API、零 Redis）",
     lifespan=lifespan,
 )

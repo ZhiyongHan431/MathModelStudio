@@ -123,10 +123,10 @@ watch(
         <div class="rounded-xl bg-blue-50/70 border border-blue-200/70 p-3.5 text-xs text-blue-900 space-y-1">
           <div class="font-semibold flex items-center gap-1.5">
             <Terminal class="w-3.5 h-3.5" />
-            桌面版已内置 uv 与 Typst；如需手动启用本地 PDF 编译：
+            桌面版已内置 uv 与 Typst；如需手动安装本地 PDF 编译工具：
           </div>
           <code class="block bg-white/80 rounded px-2.5 py-1.5 font-mono text-[11px] text-slate-800">
-            brew install typst
+            macOS: brew install typst &nbsp;|&nbsp; Windows: winget install Typst.Typst
           </code>
         </div>
       </div>

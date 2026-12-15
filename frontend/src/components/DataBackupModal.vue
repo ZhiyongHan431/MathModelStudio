@@ -34,6 +34,8 @@ const importMsg = ref("");
 const importError = ref("");
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const hasFinderReveal = Boolean(window.mathmodelDesktop?.revealInFinder);
+const openFolderLabel =
+  window.mathmodelDesktop?.platform === "darwin" ? "在 Finder 打开" : "在资源管理器打开";
 
 async function loadInfo() {
   loadingInfo.value = true;
@@ -171,7 +173,7 @@ async function handleImportFile(e: Event) {
                 class="shrink-0 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 flex items-center gap-1"
               >
                 <FolderOpen class="w-3 h-3" />
-                在 Finder 打开
+                {{ openFolderLabel }}
               </button>
             </div>
           </div>

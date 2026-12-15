@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -194,7 +195,7 @@ def export_typst_and_pdf(
     """生成自包含、高兼容 Typst 源码（含表格与图片）；若已安装 typst 则自动编译 paper.pdf。"""
     typ_lines: list[str] = [
         '#set page(paper: "a4", margin: (x: 2.5cm, y: 2.5cm), numbering: "1")',
-        '#set text(font: ("Songti SC", "PingFang SC", "Noto Serif CJK SC", "AR PL SungtiL GB", "SimSun", "Linux Libertine"), size: 11pt, lang: "'
+        '#set text(font: ("Songti SC", "PingFang SC", "Microsoft YaHei", "SimSun", "SimHei", "Noto Serif CJK SC", "AR PL SungtiL GB", "Linux Libertine"), size: 11pt, lang: "'
         + ("en" if language == "en" else "zh")
         + '")',
         "#set par(leading: 0.8em, justify: true)",
@@ -301,14 +302,21 @@ def export_typst_and_pdf(
         return typ_path, None, "未检测到 typst 命令，已保存 paper.typ 源码（安装 typst 后可自动编译 PDF）。"
 
     pdf_path = work_dir / "paper.pdf"
+    run_kwargs: dict[str, Any] = {
+        "cwd": str(work_dir),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 60,
+        "check": False,
+    }
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
             [typst_bin, "compile", str(typ_path), str(pdf_path)],
-            cwd=str(work_dir),
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
+            **run_kwargs,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return typ_path, None, f"Typst 编译异常（已保留 paper.typ 与 Word 文档）: {exc}"

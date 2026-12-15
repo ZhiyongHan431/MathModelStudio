@@ -8,6 +8,7 @@ files:
   - splash.html
   - package.json
   - assets/icon.png
+  - assets/icon.ico
 extraResources:
   - from: ../frontend/dist
     to: frontend-dist
@@ -31,3 +32,19 @@ mac:
 dmg:
   title: MathModel Studio
   format: UDZO
+win:
+  icon: assets/icon.ico
+  requestedExecutionLevel: asInvoker
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: MathModelStudio-${version}-Setup-${arch}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: MathModel Studio
+  deleteAppDataOnUninstall: false
