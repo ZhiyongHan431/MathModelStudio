@@ -10,6 +10,7 @@ import {
   Loader2,
   Clock,
   PauseCircle,
+  HardDrive,
 } from "lucide-vue-next";
 import { useTasksStore } from "@/stores/tasks";
 import { useSettingsStore } from "@/stores/settings";
@@ -18,6 +19,7 @@ import type { TaskStatus } from "@/types";
 const emit = defineEmits<{
   (e: "open-settings"): void;
   (e: "open-doctor"): void;
+  (e: "open-backup"): void;
 }>();
 
 const tasksStore = useTasksStore();
@@ -165,6 +167,15 @@ async function handleDelete(e: MouseEvent, taskId: string) {
           class="w-2 h-2 rounded-full shrink-0"
           :class="settingsStore.isConfigured ? 'bg-emerald-500' : 'bg-amber-500'"
         />
+      </button>
+
+      <button
+        type="button"
+        @click="emit('open-backup')"
+        class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-slate-600 hover:bg-slate-200/60 transition-colors"
+      >
+        <HardDrive class="w-3.5 h-3.5" />
+        历史备份与迁移
       </button>
 
       <button

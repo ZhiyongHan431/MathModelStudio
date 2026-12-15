@@ -11,15 +11,16 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.agents.workflow import task_runner
-from app.config import get_frontend_dist_dir
+from app.config import get_frontend_dist_dir, get_workspaces_dir
 from app.db import db
-from app.routers import files_router, settings_router, tasks_router, ws_router
+from app.routers import backup_router, files_router, settings_router, tasks_router, ws_router
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await db.init()
     await db.recover_interrupted_tasks()
+    await db.reconcile_workspace_paths(get_workspaces_dir())
     try:
         yield
     finally:
@@ -28,7 +29,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="MathModel Studio API",
-    version="0.2.1",
+    version="0.2.2",
     description="本地优先的数学建模多 Agent 软件后端（无积分、直连大模型 API、零 Redis）",
     lifespan=lifespan,
 )
@@ -45,6 +46,7 @@ app.add_middleware(
 app.include_router(settings_router.router)
 app.include_router(tasks_router.router)
 app.include_router(files_router.router)
+app.include_router(backup_router.router)
 app.include_router(ws_router.router)
 
 _frontend_dist = get_frontend_dist_dir()

@@ -370,3 +370,86 @@ async def test_audit_regression_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     with TestClient(app) as client:
         r_404 = client.get("/api/not-a-real-endpoint")
         assert r_404.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_backup_export_import_and_path_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """测试整包备份导出、跨目录无损合并导入与 work_dir 路径自愈。"""
+    from app.db import db
+    from app.main import app
+
+    dir_a = tmp_path / "mac_old"
+    dir_b = tmp_path / "mac_new"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    # 1. 在旧目录创建历史任务、事件与论文文件，并导出整包备份
+    monkeypatch.setenv("MATHMODEL_DATA_DIR", str(dir_a))
+    await db.init()
+    ws_a = dir_a / "workspaces" / "hist_001"
+    (ws_a / "figures").mkdir(parents=True, exist_ok=True)
+    (ws_a / "paper.md").write_text("# 历史论文\n\n内容完整保留。", encoding="utf-8")
+    (ws_a / "figures" / "demo.png").write_bytes(b"fake-png-bytes")
+
+    await db.create_task(
+        task_id="hist_001",
+        title="历史论文",
+        problem_text="旧电脑上的题目",
+        template="cumcm",
+        language="zh",
+        output_format="typst_pdf",
+        enable_hil=False,
+        work_dir="/old/nonexistent/path/hist_001",  # 故意写入失效旧路径测试路径自愈
+    )
+    await db.update_task(
+        "hist_001", status=TaskStatus.COMPLETED, stage="done", paper_markdown="# 历史论文"
+    )
+    await db.append_event(
+        TaskEvent(task_id="hist_001", event_type="done", title="完成", content="ok")
+    )
+
+    # 启动路径自愈应自动修复失效旧路径
+    healed = await db.reconcile_workspace_paths(dir_a / "workspaces")
+    assert healed == 1
+    assert (await db.get_task("hist_001")).work_dir == str(ws_a.resolve())
+
+    with TestClient(app) as client:
+        r_info = client.get("/api/backup/info")
+        assert r_info.status_code == 200
+        assert r_info.json()["task_count"] == 1
+
+        r_exp = client.get("/api/backup/export")
+        assert r_exp.status_code == 200
+        backup_bytes = r_exp.content
+        assert len(backup_bytes) > 500
+
+    # 2. 切换到全新目录（模拟卸载重装或换新 Mac）并导入备份
+    monkeypatch.setenv("MATHMODEL_DATA_DIR", str(dir_b))
+    with TestClient(app) as client:
+        r_imp = client.post(
+            "/api/backup/import",
+            files={"file": ("backup.zip", backup_bytes, "application/zip")},
+        )
+        assert r_imp.status_code == 200, r_imp.text
+        imp_data = r_imp.json()
+        assert imp_data["imported_tasks"] == 1
+        assert imp_data["skipped_tasks"] == 0
+
+        # 再次导入同一备份应跳过已存在任务（无损幂等）
+        r_imp2 = client.post(
+            "/api/backup/import",
+            files={"file": ("backup.zip", backup_bytes, "application/zip")},
+        )
+        assert r_imp2.status_code == 200
+        assert r_imp2.json()["imported_tasks"] == 0
+        assert r_imp2.json()["skipped_tasks"] == 1
+
+        # 验证任务详情、事件流与文件均已迁移到新目录
+        detail = client.get("/api/tasks/hist_001").json()
+        assert detail["task"]["title"] == "历史论文"
+        assert detail["task"]["work_dir"] == str((dir_b / "workspaces" / "hist_001").resolve())
+        assert len(detail["events"]) == 1
+        files = client.get("/api/tasks/hist_001/files").json()["files"]
+        assert any(f["path"] == "figures/demo.png" for f in files)

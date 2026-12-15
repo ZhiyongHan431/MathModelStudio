@@ -25,28 +25,55 @@ function getPaths() {
     ? path.join(process.resourcesPath, "bin")
     : path.resolve(__dirname, "bundled-bin");
 
-  // 使用无空格目录名 MathModelStudio，避免 macOS 上 Python venv/bin/* 的 #! shebang 因路径含空格失效
-  const appDataDir = path.join(app.getPath("appData"), "MathModelStudio", "runtime");
-  fs.mkdirSync(appDataDir, { recursive: true });
+  // 1. Python 虚拟环境与 uv 缓存放在 Application Support（无空格，且不污染用户文稿目录）
+  const runtimeDir = path.join(app.getPath("appData"), "MathModelStudio", "runtime");
+  fs.mkdirSync(runtimeDir, { recursive: true });
 
-  // 平滑迁移旧版本（MathModel Studio/runtime）中已保存的 API Key 数据库与历史任务
-  const legacyDir = path.join(app.getPath("userData"), "runtime");
-  const newDb = path.join(appDataDir, "mathmodel_studio.db");
-  const legacyDb = path.join(legacyDir, "mathmodel_studio.db");
-  if (legacyDir !== appDataDir && !fs.existsSync(newDb) && fs.existsSync(legacyDb)) {
-    try {
-      fs.copyFileSync(legacyDb, newDb);
-      const legacyWs = path.join(legacyDir, "workspaces");
-      const newWs = path.join(appDataDir, "workspaces");
-      if (fs.existsSync(legacyWs) && !fs.existsSync(newWs)) {
-        fs.cpSync(legacyWs, newWs, { recursive: true });
+  // 2. 用户历史会话数据库与论文产物优先存放在 ~/Documents/MathModelStudio（彻底防卸载误删）
+  let userDataDir = path.join(app.getPath("documents"), "MathModelStudio");
+  try {
+    fs.mkdirSync(userDataDir, { recursive: true });
+    // 探测可写性（若用户在 macOS 权限弹窗点了不允许，自动安全回退到 Application Support）
+    const probe = path.join(userDataDir, ".write_test");
+    fs.writeFileSync(probe, "ok");
+    fs.unlinkSync(probe);
+  } catch {
+    userDataDir = path.join(app.getPath("appData"), "MathModelStudio", "data");
+    fs.mkdirSync(userDataDir, { recursive: true });
+  }
+
+  // 3. 自动平滑迁移旧版本（v0.1.x / v0.2.0 / v0.2.1）的数据库与历史工作区到新目录
+  const newDb = path.join(userDataDir, "mathmodel_studio.db");
+  if (!fs.existsSync(newDb)) {
+    const legacyCandidates = [
+      runtimeDir,
+      path.join(app.getPath("userData"), "runtime"),
+      path.join(app.getPath("appData"), "MathModel Studio", "runtime"),
+    ];
+    for (const oldDir of legacyCandidates) {
+      if (oldDir === userDataDir) continue;
+      const oldDb = path.join(oldDir, "mathmodel_studio.db");
+      if (!fs.existsSync(oldDb)) continue;
+      try {
+        fs.copyFileSync(oldDb, newDb);
+        for (const suffix of ["-wal", "-shm"]) {
+          if (fs.existsSync(oldDb + suffix)) {
+            fs.copyFileSync(oldDb + suffix, newDb + suffix);
+          }
+        }
+        const oldWs = path.join(oldDir, "workspaces");
+        const newWs = path.join(userDataDir, "workspaces");
+        if (fs.existsSync(oldWs) && !fs.existsSync(newWs)) {
+          fs.cpSync(oldWs, newWs, { recursive: true });
+        }
+        break;
+      } catch (err) {
+        console.error("[migrate] legacy data migration skipped:", err);
       }
-    } catch (err) {
-      console.error("[migrate] legacy data migration skipped:", err);
     }
   }
 
-  return { isPackaged, backendDir, frontendDist, bundledBinDir, appDataDir };
+  return { isPackaged, backendDir, frontendDist, bundledBinDir, runtimeDir, userDataDir };
 }
 
 function buildRuntimeEnv(bundledBinDir, extra = {}) {
@@ -313,15 +340,15 @@ async function waitForHealth(url, timeoutMs = 40000) {
 }
 
 async function startBackend() {
-  const { backendDir, frontendDist, bundledBinDir, appDataDir } = getPaths();
+  const { backendDir, frontendDist, bundledBinDir, runtimeDir, userDataDir } = getPaths();
   const port = await findFreePort();
   backendUrl = `http://127.0.0.1:${port}`;
-  const pythonBin = await ensurePythonVenv(backendDir, bundledBinDir, appDataDir);
+  const pythonBin = await ensurePythonVenv(backendDir, bundledBinDir, runtimeDir);
 
   updateSplashStatus("正在启动本地 FastAPI 建模引擎...");
   const env = buildRuntimeEnv(bundledBinDir, {
     MATHMODEL_DESKTOP: "1",
-    MATHMODEL_DATA_DIR: appDataDir,
+    MATHMODEL_DATA_DIR: userDataDir,
     MATHMODEL_FRONTEND_DIST: frontendDist,
     PYTHONUTF8: "1",
   });

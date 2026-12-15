@@ -9,6 +9,7 @@ import NewTaskView from "@/components/NewTaskView.vue";
 import TaskWorkspace from "@/components/TaskWorkspace.vue";
 import ApiSettingsModal from "@/components/ApiSettingsModal.vue";
 import EnvDoctorModal from "@/components/EnvDoctorModal.vue";
+import DataBackupModal from "@/components/DataBackupModal.vue";
 
 const settingsStore = useSettingsStore();
 const tasksStore = useTasksStore();
@@ -17,6 +18,7 @@ const ready = ref(false);
 const bootError = ref("");
 const settingsOpen = ref(false);
 const doctorOpen = ref(false);
+const backupOpen = ref(false);
 
 async function boot() {
   bootError.value = "";
@@ -71,6 +73,7 @@ onMounted(() => {
       <Sidebar
         @open-settings="settingsOpen = true"
         @open-doctor="doctorOpen = true"
+        @open-backup="backupOpen = true"
       />
 
       <TaskWorkspace
@@ -86,6 +89,10 @@ onMounted(() => {
       <EnvDoctorModal
         :open="doctorOpen"
         @close="doctorOpen = false"
+      />
+      <DataBackupModal
+        :open="backupOpen"
+        @close="backupOpen = false"
       />
     </template>
   </div>

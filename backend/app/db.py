@@ -131,6 +131,28 @@ class Database:
                 await conn.commit()
                 return (cur1.rowcount or 0) + (cur2.rowcount or 0)
 
+    async def reconcile_workspace_paths(self, workspaces_dir: Path) -> int:
+        """启动或导入备份后自动修正历史任务的 work_dir 绝对路径，确保迁目录后旧会话 100% 可访问。"""
+        ws_root = workspaces_dir.resolve()
+        updated = 0
+        now = _now_iso()
+        async with self._write_lock:
+            async with self._connect() as conn:
+                await self._configure_conn(conn)
+                cursor = await conn.execute("SELECT task_id, work_dir FROM tasks")
+                rows = await cursor.fetchall()
+                for task_id, old_work_dir in rows:
+                    expected = ws_root / task_id
+                    if expected.is_dir() and str(expected) != old_work_dir:
+                        await conn.execute(
+                            "UPDATE tasks SET work_dir = ?, updated_at = ? WHERE task_id = ?",
+                            (str(expected), now, task_id),
+                        )
+                        updated += 1
+                if updated:
+                    await conn.commit()
+        return updated
+
     # ---------- Settings ----------
 
     async def get_settings(self) -> AppApiSettings:
