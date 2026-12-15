@@ -39,28 +39,29 @@ from app.schemas import (
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """从 LLM 输出中稳健提取 JSON 对象（兼容 markdown 代码块与轻微格式噪声）。"""
-    text = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.IGNORECASE)
+    """从 LLM 输出中稳健提取 JSON 对象（兼容含内部代码块的字符串与尾逗号）。"""
+    candidates = [raw_text.strip()]
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw_text, flags=re.IGNORECASE)
     if fence_match:
-        text = fence_match.group(1).strip()
+        candidates.insert(0, fence_match.group(1).strip())
 
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        candidate = text[start : end + 1]
-        # 去除常见尾部多余逗号
-        candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
-        parsed = json.loads(candidate)
-        if isinstance(parsed, dict):
-            return parsed
+    for text in candidates:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            candidate = re.sub(r",\s*([}\]])", r"\1", text[start : end + 1])
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
     raise ValueError(f"无法从模型响应中解析有效 JSON：{raw_text[:300]}")
 
 
@@ -111,18 +112,25 @@ class TaskRunnerManager:
             hil_event=hil_event,
             manager=self,
         )
-        task = asyncio.create_task(self._run_wrapper(task_id, workflow))
-        self._handles[task_id] = ActiveTaskHandle(
-            asyncio_task=task,
+        handle = ActiveTaskHandle(
+            asyncio_task=None,  # type: ignore[arg-type]
             cancel_event=cancel_event,
             hil_event=hil_event,
         )
+        handle.asyncio_task = asyncio.create_task(
+            self._run_wrapper(task_id, workflow, handle)
+        )
+        self._handles[task_id] = handle
 
-    async def _run_wrapper(self, task_id: str, workflow: Any) -> None:
+    async def _run_wrapper(
+        self, task_id: str, workflow: Any, handle: ActiveTaskHandle
+    ) -> None:
         try:
             await workflow.run()
         finally:
-            self._handles.pop(task_id, None)
+            # 按对象身份移除，防止覆盖刚启动的新修改句柄
+            if self._handles.get(task_id) is handle:
+                self._handles.pop(task_id, None)
 
     def start_revision(
         self,
@@ -141,11 +149,14 @@ class TaskRunnerManager:
             api_settings=api_settings,
             cancel_event=cancel_event,
         )
-        task = asyncio.create_task(self._run_wrapper(task_id, workflow))
-        self._handles[task_id] = ActiveTaskHandle(
-            asyncio_task=task,
+        handle = ActiveTaskHandle(
+            asyncio_task=None,  # type: ignore[arg-type]
             cancel_event=cancel_event,
         )
+        handle.asyncio_task = asyncio.create_task(
+            self._run_wrapper(task_id, workflow, handle)
+        )
+        self._handles[task_id] = handle
 
     def cancel_task(self, task_id: str) -> bool:
         handle = self._handles.get(task_id)
@@ -154,6 +165,19 @@ class TaskRunnerManager:
         handle.cancel_event.set()
         handle.hil_event.set()  # 若正阻塞在 HIL 确认节点，立即唤醒退出
         return True
+
+    async def cancel_and_wait(self, task_id: str, timeout: float = 10.0) -> None:
+        """取消运行中的任务并等待其优雅退出，避免删除目录或数据库时发生竞态。"""
+        handle = self._handles.get(task_id)
+        if not handle:
+            return
+        handle.cancel_event.set()
+        handle.hil_event.set()
+        try:
+            await asyncio.wait_for(asyncio.shield(handle.asyncio_task), timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+            handle.asyncio_task.cancel()
+            await asyncio.gather(handle.asyncio_task, return_exceptions=True)
 
     def submit_hil_decision(self, task_id: str, decision: HILDecisionRequest) -> bool:
         handle = self._handles.get(task_id)
@@ -325,7 +349,11 @@ class MathModelWorkflow:
                 title="阶段 3/6：代码求解与数据可视化",
                 content="正在启动本地隔离 Jupyter 内核并逐问编写、调试和运行代码...",
             )
-            executor = JupyterExecutor(work_dir=self.work_dir, timeout=120)
+            executor = JupyterExecutor(
+                work_dir=self.work_dir,
+                timeout=120,
+                cancel_event=self.cancel_event,
+            )
             await executor.start()
 
             coder_results, all_figures = await self._run_coder_pipeline(
@@ -448,7 +476,7 @@ class MathModelWorkflow:
                 error_message="任务已被用户手动停止",
             )
             await self._emit(
-                "system",
+                "cancelled",
                 title="任务已停止",
                 content="任务已安全中止，已生成的中间文件保留在本地工作区。",
                 payload={"level": "warning"},
@@ -645,9 +673,13 @@ class MathModelWorkflow:
 
             for turn in range(self.api_settings.max_code_turns):
                 self._check_cancelled()
-                # 控制上下文长度，保留系统消息与最近 18 条消息
+                # 按 user 边界裁剪历史，避免截断工具调用对或让 Anthropic 收到非 user 起始消息
                 if len(messages) > 22:
-                    messages = [messages[0]] + messages[-18:]
+                    tail = messages[-18:]
+                    first_user_idx = next(
+                        (i for i, m in enumerate(tail) if m.get("role") == "user"), 0
+                    )
+                    messages = [messages[0]] + tail[first_user_idx:]
 
                 resp = await llm.chat(messages, tools=[EXECUTE_CODE_TOOL])
 
@@ -680,9 +712,14 @@ class MathModelWorkflow:
                 for tc in resp.tool_calls:
                     self._check_cancelled()
                     try:
-                        args = json.loads(tc.arguments)
+                        parsed_args = json.loads(tc.arguments or "{}")
+                        args = (
+                            parsed_args
+                            if isinstance(parsed_args, dict)
+                            else {"code": str(parsed_args), "title": label}
+                        )
                     except json.JSONDecodeError:
-                        args = {"code": tc.arguments, "title": label}
+                        args = {"code": tc.arguments or "", "title": label}
                     code = str(args.get("code") or "")
                     cell_title = str(args.get("title") or label)
 
@@ -794,13 +831,22 @@ class MathModelWorkflow:
                 )
                 for tc in resp.tool_calls:
                     try:
-                        args = json.loads(tc.arguments)
+                        parsed_args = json.loads(tc.arguments or "{}")
+                        args = (
+                            parsed_args
+                            if isinstance(parsed_args, dict)
+                            else {"query": str(parsed_args)}
+                        )
                     except json.JSONDecodeError:
-                        args = {"query": tc.arguments}
+                        args = {"query": tc.arguments or ""}
+                    try:
+                        lim = int(args.get("limit") or 3)
+                    except (TypeError, ValueError):
+                        lim = 3
                     bib = await search_openalex_papers(
                         str(args.get("query") or ""),
                         email=self.api_settings.openalex_email,
-                        limit=int(args.get("limit") or 3),
+                        limit=lim,
                     )
                     msgs.append({"role": "tool", "tool_call_id": tc.id, "content": bib})
                 resp = await llm.chat(msgs)
@@ -824,6 +870,12 @@ class MathModelWorkflow:
                 if res["figures"]
                 else "（本节无新图表）"
             )
+            if key == "eda":
+                stage_design = modeling_json.get("eda_plan", "")
+            elif key == "sensitivity":
+                stage_design = modeling_json.get("sensitivity_plan", "")
+            else:
+                stage_design = modeling_json.get("subproblem_models", {}).get(key, "")
             body_coros.append(
                 write_section(
                     key,
@@ -831,7 +883,7 @@ class MathModelWorkflow:
                     (
                         f"请撰写论文正文章节：**{res['label']}**（使用 `## ` 作为本节主标题）。\n\n"
                         f"【题目背景】\n{plan_json.get('background', '')}\n\n"
-                        f"【建模设计】\n{json.dumps(modeling_json.get('subproblem_models', {}).get(key, modeling_json.get('eda_plan', '')), ensure_ascii=False)}\n\n"
+                        f"【建模设计】\n{json.dumps(stage_design, ensure_ascii=False)}\n\n"
                         f"【真实计算总结】\n{res['summary']}\n\n"
                         f"【真实程序输出日志】\n{res['raw_outputs']}\n\n"
                         f"【本节必须合理插入的真实图表路径】\n{figs_hint}\n"

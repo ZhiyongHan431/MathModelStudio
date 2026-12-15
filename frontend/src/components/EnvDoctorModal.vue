@@ -1,19 +1,31 @@
 <script setup lang="ts">
-import { watch } from "vue";
-import { X, CheckCircle2, AlertTriangle, RefreshCw, Terminal } from "lucide-vue-next";
+import { ref, watch } from "vue";
+import { X, CheckCircle2, AlertTriangle, RefreshCw, Terminal, Loader2 } from "lucide-vue-next";
 import { useSettingsStore } from "@/stores/settings";
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const settingsStore = useSettingsStore();
+const loading = ref(false);
+const errorMsg = ref("");
+
+async function runCheck() {
+  loading.value = true;
+  errorMsg.value = "";
+  try {
+    await settingsStore.refreshEnvDoctor();
+  } catch (err: any) {
+    errorMsg.value = err?.message || "检测本地环境失败";
+  } finally {
+    loading.value = false;
+  }
+}
 
 watch(
   () => props.open,
   (isOpen) => {
-    if (isOpen) {
-      settingsStore.refreshEnvDoctor();
-    }
+    if (isOpen) runCheck();
   }
 );
 </script>
@@ -21,7 +33,7 @@ watch(
 <template>
   <div
     v-if="open"
-    class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
+    class="titlebar-no-drag fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
     @click.self="emit('close')"
   >
     <div
@@ -44,6 +56,10 @@ watch(
       </div>
 
       <div class="flex-1 overflow-y-auto px-6 py-4 space-y-4">
+        <div v-if="errorMsg" class="rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-700">
+          {{ errorMsg }}
+        </div>
+
         <div
           v-if="settingsStore.envDoctor"
           class="bg-slate-50 rounded-xl p-3.5 border border-slate-200/70 text-xs space-y-1 font-mono text-slate-600"
@@ -51,6 +67,10 @@ watch(
           <div>系统：{{ settingsStore.envDoctor.os_name }}</div>
           <div class="truncate">Python：{{ settingsStore.envDoctor.python_executable }}</div>
           <div class="truncate">数据目录：{{ settingsStore.envDoctor.data_dir }}</div>
+        </div>
+
+        <div v-if="loading && !settingsStore.envDoctor" class="py-10 flex justify-center">
+          <Loader2 class="w-6 h-6 text-blue-600 animate-spin" />
         </div>
 
         <div class="space-y-2">
@@ -103,7 +123,7 @@ watch(
         <div class="rounded-xl bg-blue-50/70 border border-blue-200/70 p-3.5 text-xs text-blue-900 space-y-1">
           <div class="font-semibold flex items-center gap-1.5">
             <Terminal class="w-3.5 h-3.5" />
-            macOS 推荐加速配置（一行命令启用秒级 PDF 编译）
+            桌面版已内置 uv 与 Typst；如需手动启用本地 PDF 编译：
           </div>
           <code class="block bg-white/80 rounded px-2.5 py-1.5 font-mono text-[11px] text-slate-800">
             brew install typst
@@ -114,10 +134,11 @@ watch(
       <div class="px-6 py-3 bg-slate-50 border-t border-slate-200/80 flex justify-between">
         <button
           type="button"
-          @click="settingsStore.refreshEnvDoctor()"
-          class="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-300 bg-white hover:bg-slate-50 flex items-center gap-1.5"
+          :disabled="loading"
+          @click="runCheck"
+          class="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-300 bg-white hover:bg-slate-50 flex items-center gap-1.5 disabled:opacity-60"
         >
-          <RefreshCw class="w-3.5 h-3.5" />
+          <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
           重新检测
         </button>
         <button

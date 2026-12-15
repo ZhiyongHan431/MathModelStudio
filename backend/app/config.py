@@ -1,6 +1,6 @@
 """应用路径与运行配置模块。
 
-支持在 macOS 桌面端（~/Library/Application Support/MathModelStudio）和本地开发目录无缝切换。
+支持在 macOS 桌面端（~/Library/Application Support/MathModelStudio，不含空格）和本地开发目录无缝切换。
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ def get_app_data_dir() -> Path:
     elif platform.system() == "Darwin" and os.environ.get("MATHMODEL_DESKTOP") == "1":
         path = Path.home() / "Library" / "Application Support" / "MathModelStudio"
     else:
-        # 本地开发默认保存在项目根下的 data/ 目录
         path = Path(__file__).resolve().parents[2] / "data"
 
     path.mkdir(parents=True, exist_ok=True)
@@ -45,7 +44,7 @@ def get_frontend_dist_dir() -> Path | None:
         if candidate.is_dir():
             return candidate
 
-    candidate = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    candidate = (Path(__file__).resolve().parents[2] / "frontend" / "dist").resolve()
     if candidate.is_dir():
         return candidate
     return None

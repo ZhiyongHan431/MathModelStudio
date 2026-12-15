@@ -1,11 +1,11 @@
-"""FastAPI 主入口：初始化 SQLite、注册所有 API/WS 路由并在生产/桌面模式下托管前端静态页。"""
+"""FastAPI 主入口：初始化 SQLite、崩溃任务恢复、安全 CORS 限制与前端静态托管。"""
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,6 +19,7 @@ from app.routers import files_router, settings_router, tasks_router, ws_router
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await db.init()
+    await db.recover_interrupted_tasks()
     try:
         yield
     finally:
@@ -27,14 +28,15 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="MathModel Studio API",
-    version="0.1.0",
+    version="0.2.1",
     description="本地优先的数学建模多 Agent 软件后端（无积分、直连大模型 API、零 Redis）",
     lifespan=lifespan,
 )
 
+# 仅允许本机前端访问，防止外部网页跨域读取本地 API 配置或触发代码执行
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -45,7 +47,6 @@ app.include_router(tasks_router.router)
 app.include_router(files_router.router)
 app.include_router(ws_router.router)
 
-# 如果存在已构建的前端 dist 目录，直接由 FastAPI 托管（方便打包或单端口访问）
 _frontend_dist = get_frontend_dist_dir()
 if _frontend_dist is not None:
     assets_dir = _frontend_dist / "assets"
@@ -54,6 +55,8 @@ if _frontend_dist is not None:
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str) -> FileResponse:
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
         candidate = (_frontend_dist / full_path).resolve()
         if (
             full_path

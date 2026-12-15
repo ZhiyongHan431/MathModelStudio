@@ -23,17 +23,32 @@ import PaperViewer from "./PaperViewer.vue";
 import FilesDrawer from "./FilesDrawer.vue";
 
 const tasksStore = useTasksStore();
-const activeTab = ref<"modeling" | "notebook" | "paper">("modeling");
+const task = computed(() => tasksStore.activeTask!);
+
+function initialTabForStage(stage?: string): "modeling" | "notebook" | "paper" {
+  if (stage === "coding") return "notebook";
+  if (stage === "writing" || stage === "compiling" || stage === "verify" || stage === "done" || stage === "revision") {
+    return "paper";
+  }
+  return "modeling";
+}
+
+const activeTab = ref<"modeling" | "notebook" | "paper">(
+  initialTabForStage(tasksStore.activeTask?.stage)
+);
 const filesDrawerOpen = ref(false);
 const editingHil = ref(false);
 const hilJsonText = ref("");
 const hilError = ref("");
+const hilSubmitting = ref(false);
+const hilActionError = ref("");
 
 // 对话修改状态
 const revisionInput = ref("");
 const revisionError = ref("");
 const sendingRevision = ref(false);
 const reverting = ref(false);
+const cancelling = ref(false);
 const timelineRef = ref<HTMLElement | null>(null);
 
 const quickPrompts = [
@@ -44,8 +59,6 @@ const quickPrompts = [
   { label: "扩展模型评价", text: "请丰富「模型评价与推广」章节，补充更具针对性的局限性分析、适用边界与工程推广建议。" },
 ];
 
-const task = computed(() => tasksStore.activeTask!);
-
 const isTaskBusy = computed(
   () =>
     tasksStore.isRunning ||
@@ -53,18 +66,17 @@ const isTaskBusy = computed(
     task.value?.status === "waiting_hil"
 );
 
-const canRevise = computed(
-  () => Boolean(tasksStore.livePaperMarkdown?.trim()) && !isTaskBusy.value
-);
+// 严格依据已持久化落盘的 paper_markdown 判断是否可对话修改，避免未完成草稿触发 400
+const hasFinalDraft = computed(() => Boolean(task.value?.paper_markdown?.trim()));
+const canRevise = computed(() => hasFinalDraft.value && !isTaskBusy.value);
 
-// 随阶段自动切换右侧最佳视图（用户仍可随时手动切回）
 watch(
   () => task.value?.stage,
-  (stage) => {
+  (stage, prev) => {
+    if (!stage || stage === prev) return;
     if (stage === "coding") activeTab.value = "notebook";
-    else if (stage === "writing" || stage === "compiling" || stage === "done") {
-      activeTab.value = "paper";
-    }
+    else if (stage === "writing" || stage === "compiling") activeTab.value = "paper";
+    else if (stage === "done" && prev !== "revision") activeTab.value = "paper";
   }
 );
 
@@ -92,7 +104,6 @@ const timelineEvents = computed(() =>
   )
 );
 
-// 新消息到达时自动滚动到底部
 watch(
   () => timelineEvents.value.length,
   async () => {
@@ -103,7 +114,6 @@ watch(
   }
 );
 
-// 对话修改触发新代码单元时，切到 Notebook 方便观察；论文更新完成后切回论文预览
 watch(
   () => tasksStore.events.length,
   () => {
@@ -117,20 +127,73 @@ watch(
   }
 );
 
+function formatModelName(m: any): string {
+  return m && typeof m === "object" ? String(m.model_name || "") : "";
+}
+
+function formatModelFormulation(m: any): string {
+  if (m && typeof m === "object") return String(m.formulation || "");
+  return String(m ?? "");
+}
+
 function openHilEditor() {
   hilJsonText.value = JSON.stringify(task.value.modeling_json || {}, null, 2);
   hilError.value = "";
   editingHil.value = true;
 }
 
-async function submitEditedHil() {
-  hilError.value = "";
+async function handleApproveHil() {
+  if (hilSubmitting.value) return;
+  hilActionError.value = "";
+  hilSubmitting.value = true;
   try {
-    const parsed = JSON.parse(hilJsonText.value);
-    editingHil.value = false;
-    await tasksStore.submitHilDecision("edit", parsed, "用户已微调建模方案");
+    await tasksStore.submitHilDecision("approve");
+  } catch (e: any) {
+    hilActionError.value = e?.message || "确认失败";
+  } finally {
+    hilSubmitting.value = false;
+  }
+}
+
+async function submitEditedHil() {
+  if (hilSubmitting.value) return;
+  hilError.value = "";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(hilJsonText.value);
   } catch (e: any) {
     hilError.value = `JSON 格式有误：${e?.message}`;
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    hilError.value = "建模方案必须是一个 JSON 对象（{ ... }）";
+    return;
+  }
+
+  hilSubmitting.value = true;
+  try {
+    await tasksStore.submitHilDecision(
+      "edit",
+      parsed as Record<string, any>,
+      "用户已微调建模方案"
+    );
+    editingHil.value = false;
+  } catch (e: any) {
+    hilError.value = `提交修改失败：${e?.message || "未知错误"}`;
+  } finally {
+    hilSubmitting.value = false;
+  }
+}
+
+async function handleCancelTask() {
+  if (cancelling.value) return;
+  cancelling.value = true;
+  try {
+    await tasksStore.cancelActiveTask();
+  } catch (e: any) {
+    revisionError.value = e?.message || "停止任务失败";
+  } finally {
+    cancelling.value = false;
   }
 }
 
@@ -215,12 +278,18 @@ async function handleRevert() {
               :class="
                 stageIndex(task.stage) > idx
                   ? 'bg-emerald-50 text-emerald-700 font-medium'
-                  : stageIndex(task.stage) === idx && task.status === 'running'
-                    ? 'bg-blue-600 text-white font-medium'
-                    : 'bg-slate-100 text-slate-500'
+                  : stageIndex(task.stage) === idx && task.status === 'waiting_hil'
+                    ? 'bg-amber-100 text-amber-800 font-medium'
+                    : stageIndex(task.stage) === idx && task.status === 'running'
+                      ? 'bg-blue-600 text-white font-medium'
+                      : 'bg-slate-100 text-slate-500'
               "
             >
               <CheckCircle2 v-if="stageIndex(task.stage) > idx" class="w-3 h-3" />
+              <PauseCircle
+                v-else-if="stageIndex(task.stage) === idx && task.status === 'waiting_hil'"
+                class="w-3 h-3"
+              />
               <Loader2
                 v-else-if="stageIndex(task.stage) === idx && task.status === 'running'"
                 class="w-3 h-3 animate-spin"
@@ -251,10 +320,12 @@ async function handleRevert() {
         <button
           v-if="isTaskBusy"
           type="button"
-          @click="tasksStore.cancelActiveTask()"
-          class="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-medium flex items-center gap-1.5"
+          :disabled="cancelling"
+          @click="handleCancelTask"
+          class="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-60"
         >
-          <Square class="w-3 h-3 fill-current" />
+          <Loader2 v-if="cancelling" class="w-3 h-3 animate-spin" />
+          <Square v-else class="w-3 h-3 fill-current" />
           停止运行
         </button>
 
@@ -269,6 +340,7 @@ async function handleRevert() {
 
         <a
           :href="buildApiUrl(`/api/tasks/${task.task_id}/files/download-zip`)"
+          :download="`mathmodel_${task.task_id}.zip`"
           class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center gap-1.5"
         >
           <Download class="w-3.5 h-3.5" />
@@ -282,23 +354,29 @@ async function handleRevert() {
       v-if="task.status === 'waiting_hil'"
       class="px-5 py-3 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3"
     >
-      <div class="flex items-center gap-2 text-xs text-amber-900 font-medium">
-        <PauseCircle class="w-4 h-4 text-amber-600 shrink-0" />
-        <span>建模方案已生成并暂停：请查看右侧「建模方案」，确认无误后将启动本地 Python 代码求解。</span>
+      <div class="space-y-1">
+        <div class="flex items-center gap-2 text-xs text-amber-900 font-medium">
+          <PauseCircle class="w-4 h-4 text-amber-600 shrink-0" />
+          <span>建模方案已生成并暂停：请查看右侧「建模方案」，确认无误后将启动本地 Python 代码求解。</span>
+        </div>
+        <p v-if="hilActionError" class="text-[11px] text-rose-600 pl-6">{{ hilActionError }}</p>
       </div>
       <div class="flex items-center gap-2">
         <button
           type="button"
+          :disabled="hilSubmitting"
           @click="openHilEditor"
-          class="px-3 py-1.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100/50 text-amber-900 text-xs font-medium"
+          class="px-3 py-1.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100/50 text-amber-900 text-xs font-medium disabled:opacity-60"
         >
           修改方案 JSON
         </button>
         <button
           type="button"
-          @click="tasksStore.submitHilDecision('approve')"
-          class="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium"
+          :disabled="hilSubmitting"
+          @click="handleApproveHil"
+          class="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium flex items-center gap-1.5 disabled:opacity-60"
         >
+          <Loader2 v-if="hilSubmitting" class="w-3.5 h-3.5 animate-spin" />
           确认并继续求解
         </button>
       </div>
@@ -342,8 +420,9 @@ async function handleRevert() {
               'bg-indigo-50/90 border-indigo-200 text-indigo-950 mr-2': ev.event_type === 'revision_reply' || ev.event_type === 'paper_updated',
               'bg-blue-50/80 border-blue-200 text-blue-900': ev.event_type === 'stage',
               'bg-rose-50 border-rose-200 text-rose-900': ev.event_type === 'error',
+              'bg-amber-50 border-amber-200 text-amber-900': ev.event_type === 'cancelled',
               'bg-emerald-50/80 border-emerald-200 text-emerald-900': ev.event_type === 'done' || ev.event_type === 'verify',
-              'bg-white border-slate-200/80 text-slate-700': !['user_revision', 'revision_reply', 'paper_updated', 'stage', 'error', 'done', 'verify'].includes(ev.event_type),
+              'bg-white border-slate-200/80 text-slate-700': !['user_revision', 'revision_reply', 'paper_updated', 'stage', 'error', 'cancelled', 'done', 'verify'].includes(ev.event_type),
             }"
           >
             <div class="font-semibold flex items-center justify-between gap-2">
@@ -359,9 +438,9 @@ async function handleRevert() {
             </div>
             <p
               v-if="ev.content"
-              class="mt-1.5 whitespace-pre-wrap leading-relaxed"
+              class="mt-1.5 whitespace-pre-wrap leading-relaxed break-words"
               :class="
-                ['user_revision', 'revision_reply', 'paper_updated'].includes(ev.event_type)
+                ['user_revision', 'revision_reply', 'paper_updated', 'error', 'cancelled'].includes(ev.event_type)
                   ? ''
                   : 'opacity-90 line-clamp-6'
               "
@@ -371,12 +450,11 @@ async function handleRevert() {
           </div>
         </div>
 
-        <!-- 底部多轮对话修改输入框（初稿生成后自动激活） -->
+        <!-- 底部多轮对话修改输入框（仅在完整初稿已落盘后激活） -->
         <div
-          v-if="tasksStore.livePaperMarkdown"
+          v-if="hasFinalDraft"
           class="p-3 border-t border-slate-200/80 bg-white space-y-2"
         >
-          <!-- 快捷精修建议 -->
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="qp in quickPrompts"
@@ -475,15 +553,15 @@ async function handleRevert() {
               </p>
               <div class="grid grid-cols-1 gap-2.5">
                 <div
-                  v-for="sp in task.plan_json.subproblems || []"
-                  :key="sp.id"
+                  v-for="(sp, idx) in task.plan_json.subproblems || []"
+                  :key="String(sp?.id ?? idx)"
                   class="p-3.5 rounded-xl border border-slate-200/80 bg-white"
                 >
                   <div class="text-xs font-semibold text-blue-700">
-                    {{ sp.id?.toUpperCase() }} · {{ sp.title }}
+                    {{ String(sp?.id ?? `Q${idx + 1}`).toUpperCase() }} · {{ sp?.title || "子问题" }}
                   </div>
                   <div class="text-xs text-slate-600 mt-1 leading-relaxed">
-                    {{ sp.description }}
+                    {{ sp?.description || "" }}
                   </div>
                 </div>
               </div>
@@ -497,7 +575,7 @@ async function handleRevert() {
                 <p class="text-xs text-slate-600 leading-relaxed">{{ task.modeling_json.eda_plan }}</p>
               </div>
 
-              <div v-if="task.modeling_json.assumptions?.length" class="p-4 rounded-xl border border-slate-200/80">
+              <div v-if="Array.isArray(task.modeling_json.assumptions) && task.modeling_json.assumptions.length" class="p-4 rounded-xl border border-slate-200/80">
                 <div class="text-xs font-semibold text-slate-800 mb-2">核心模型假设</div>
                 <ul class="list-disc pl-5 space-y-1 text-xs text-slate-600">
                   <li v-for="(a, idx) in task.modeling_json.assumptions" :key="idx">{{ a }}</li>
@@ -506,14 +584,14 @@ async function handleRevert() {
 
               <div
                 v-for="(m, sid) in task.modeling_json.subproblem_models || {}"
-                :key="sid"
+                :key="String(sid)"
                 class="p-4 rounded-xl border border-blue-100 bg-blue-50/30 space-y-1.5"
               >
                 <div class="text-xs font-semibold text-blue-900">
-                  {{ String(sid).toUpperCase() }} 模型：{{ m.model_name }}
+                  {{ String(sid).toUpperCase() }} 模型：{{ formatModelName(m) }}
                 </div>
                 <p class="text-xs text-slate-700 whitespace-pre-wrap leading-relaxed">
-                  {{ m.formulation }}
+                  {{ formatModelFormulation(m) }}
                 </p>
               </div>
 
@@ -535,6 +613,8 @@ async function handleRevert() {
           <NotebookViewer
             v-else-if="activeTab === 'notebook'"
             :task-id="task.task_id"
+            :is-task-busy="isTaskBusy"
+            :cache-key="tasksStore.paperVersion"
             :cells="tasksStore.codeCells"
           />
 
@@ -563,7 +643,7 @@ async function handleRevert() {
     <!-- HIL JSON 编辑弹窗 -->
     <div
       v-if="editingHil"
-      class="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+      class="titlebar-no-drag fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
       @click.self="editingHil = false"
     >
       <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl p-5 space-y-3">
@@ -577,6 +657,7 @@ async function handleRevert() {
         <div class="flex justify-end gap-2">
           <button
             type="button"
+            :disabled="hilSubmitting"
             @click="editingHil = false"
             class="px-3.5 py-1.5 rounded-lg text-xs text-slate-600 hover:bg-slate-100"
           >
@@ -584,9 +665,11 @@ async function handleRevert() {
           </button>
           <button
             type="button"
+            :disabled="hilSubmitting"
             @click="submitEditedHil"
-            class="px-4 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white"
+            class="px-4 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white flex items-center gap-1.5 disabled:opacity-60"
           >
+            <Loader2 v-if="hilSubmitting" class="w-3.5 h-3.5 animate-spin" />
             应用修改并开始求解
           </button>
         </div>

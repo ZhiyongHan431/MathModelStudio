@@ -22,6 +22,13 @@ function defaultRole(): ModelRoleConfig {
   };
 }
 
+function isRoleReady(cfg: ModelRoleConfig): boolean {
+  if (!cfg.model.trim() || !cfg.base_url.trim()) return false;
+  const isLocal =
+    cfg.base_url.includes("localhost") || cfg.base_url.includes("127.0.0.1");
+  return isLocal || cfg.api_key.trim().length > 0;
+}
+
 export const useSettingsStore = defineStore("settings", () => {
   const presets = ref<ProviderPreset[]>([]);
   const envDoctor = ref<EnvDoctorResponse | null>(null);
@@ -41,22 +48,29 @@ export const useSettingsStore = defineStore("settings", () => {
     max_code_turns: 20,
   });
 
+  function resolveRoleConfig(role: "coordinator" | "modeler" | "coder" | "writer"): ModelRoleConfig {
+    if (settings.value.mode === "simple") {
+      return settings.value.default_model;
+    }
+    const cfg = settings.value[role];
+    return cfg.model.trim() ? cfg : settings.value.default_model;
+  }
+
   const isConfigured = computed(() => {
-    const cfg =
-      settings.value.mode === "simple"
-        ? settings.value.default_model
-        : settings.value.coordinator;
-    if (!cfg.model.trim()) return false;
-    const isLocal =
-      cfg.base_url.includes("localhost") || cfg.base_url.includes("127.0.0.1");
-    return isLocal || cfg.api_key.trim().length > 0;
+    if (settings.value.mode === "simple") {
+      return isRoleReady(settings.value.default_model);
+    }
+    return (["coordinator", "modeler", "coder", "writer"] as const).every((r) =>
+      isRoleReady(resolveRoleConfig(r))
+    );
   });
 
   const activeModelSummary = computed(() => {
     if (settings.value.mode === "simple") {
       return settings.value.default_model.model || "未配置模型";
     }
-    return `分角色 (${settings.value.coder.model || settings.value.default_model.model})`;
+    const coderModel = resolveRoleConfig("coder").model || "未配置";
+    return `分角色 (${coderModel})`;
   });
 
   async function loadAll() {

@@ -64,7 +64,7 @@ async def test_connection(payload: TestConnectionRequest) -> TestConnectionRespo
             model=payload.model.strip(),
             api_key=payload.api_key,
             base_url=payload.base_url,
-            max_tokens=16,
+            max_tokens=128,
             temperature=0.0,
         )
         latency = int((time.perf_counter() - started) * 1000)

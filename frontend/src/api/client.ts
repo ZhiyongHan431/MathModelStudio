@@ -21,6 +21,15 @@ export function buildApiUrl(path: string): string {
   return `${resolvedBaseUrl}${clean}`;
 }
 
+export function encodeRelPath(relPath: string): string {
+  return relPath
+    .trim()
+    .replace(/^\.\//, "")
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
 export function buildWsUrl(path: string): string {
   const clean = path.startsWith("/") ? path : `/${path}`;
   if (resolvedBaseUrl) {
@@ -40,7 +49,15 @@ export async function apiRequest<T>(
     let detail = `请求失败 (${res.status})`;
     try {
       const errData = await res.json();
-      if (errData?.detail) detail = String(errData.detail);
+      if (Array.isArray(errData?.detail)) {
+        detail = errData.detail
+          .map((item: any) => item?.msg || JSON.stringify(item))
+          .join("；");
+      } else if (typeof errData?.detail === "string" && errData.detail.trim()) {
+        detail = errData.detail;
+      } else if (errData?.detail) {
+        detail = JSON.stringify(errData.detail);
+      }
     } catch {
       // ignore non-json error body
     }

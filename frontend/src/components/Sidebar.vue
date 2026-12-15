@@ -38,10 +38,21 @@ function statusColor(status: TaskStatus) {
   }
 }
 
+async function handleSelect(taskId: string) {
+  try {
+    await tasksStore.openTask(taskId);
+  } catch (err: any) {
+    window.alert(err?.message || "加载任务详情失败");
+  }
+}
+
 async function handleDelete(e: MouseEvent, taskId: string) {
   e.stopPropagation();
-  if (window.confirm("确定要删除该任务及其本地生成的产物文件吗？")) {
+  if (!window.confirm("确定要删除该任务及其本地生成的产物文件吗？")) return;
+  try {
     await tasksStore.deleteTask(taskId);
+  } catch (err: any) {
+    window.alert(err?.message || "删除任务失败");
   }
 }
 </script>
@@ -89,42 +100,47 @@ async function handleDelete(e: MouseEvent, taskId: string) {
         暂无历史任务<br />点击上方按钮开始第一次建模
       </div>
 
-      <button
+      <div
         v-for="task in tasksStore.tasks"
         :key="task.task_id"
-        type="button"
-        @click="tasksStore.openTask(task.task_id)"
-        class="group w-full text-left px-2.5 py-2 rounded-lg transition-colors flex items-start gap-2"
+        class="group w-full rounded-lg transition-colors flex items-start gap-1 pr-1"
         :class="
           tasksStore.activeTaskId === task.task_id
             ? 'bg-white shadow-sm ring-1 ring-slate-200/80 text-slate-900'
             : 'hover:bg-slate-200/60 text-slate-700'
         "
       >
-        <div class="mt-0.5 shrink-0" :class="statusColor(task.status)">
-          <Loader2 v-if="task.status === 'running'" class="w-3.5 h-3.5 animate-spin" />
-          <PauseCircle v-else-if="task.status === 'waiting_hil'" class="w-3.5 h-3.5" />
-          <CheckCircle2 v-else-if="task.status === 'completed'" class="w-3.5 h-3.5" />
-          <AlertCircle v-else-if="task.status === 'failed'" class="w-3.5 h-3.5" />
-          <Clock v-else class="w-3.5 h-3.5" />
-        </div>
-        <div class="min-w-0 flex-1">
-          <div class="text-xs font-medium truncate">{{ task.title }}</div>
-          <div class="text-[10px] text-slate-400 mt-0.5 flex items-center gap-1.5">
-            <span class="uppercase">{{ task.template }}</span>
-            <span>·</span>
-            <span>{{ new Date(task.created_at).toLocaleDateString() }}</span>
+        <button
+          type="button"
+          @click="handleSelect(task.task_id)"
+          class="flex-1 min-w-0 text-left px-2.5 py-2 flex items-start gap-2"
+        >
+          <div class="mt-0.5 shrink-0" :class="statusColor(task.status)">
+            <Loader2 v-if="task.status === 'running'" class="w-3.5 h-3.5 animate-spin" />
+            <PauseCircle v-else-if="task.status === 'waiting_hil'" class="w-3.5 h-3.5" />
+            <CheckCircle2 v-else-if="task.status === 'completed'" class="w-3.5 h-3.5" />
+            <AlertCircle v-else-if="task.status === 'failed'" class="w-3.5 h-3.5" />
+            <Clock v-else class="w-3.5 h-3.5" />
           </div>
-        </div>
-        <span
-          role="button"
+          <div class="min-w-0 flex-1">
+            <div class="text-xs font-medium truncate">{{ task.title }}</div>
+            <div class="text-[10px] text-slate-400 mt-0.5 flex items-center gap-1.5">
+              <span class="uppercase">{{ task.template }}</span>
+              <span>·</span>
+              <span>{{ new Date(task.created_at).toLocaleDateString() }}</span>
+            </div>
+          </div>
+        </button>
+
+        <button
+          type="button"
           title="删除任务"
           @click="handleDelete($event, task.task_id)"
-          class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-rose-50 hover:text-rose-600 text-slate-400 transition-opacity"
+          class="mt-1.5 opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded hover:bg-rose-50 hover:text-rose-600 text-slate-400 transition-opacity shrink-0"
         >
           <Trash2 class="w-3.5 h-3.5" />
-        </span>
-      </button>
+        </button>
+      </div>
     </div>
 
     <!-- 底部设置与环境状态 -->

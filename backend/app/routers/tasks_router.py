@@ -141,14 +141,23 @@ async def create_task(
     work_dir = get_workspaces_dir() / task_id
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    # 保存用户上传的附件数据文件
+    # 保存用户上传的附件数据文件（过滤非法文件名并限制单文件 50MB）
+    reserved_names = {"paper.md", "paper.docx", "paper.pdf", "paper.typ", "paper.tex", "notebook.ipynb", "results.json", "verify_report.json"}
     if files:
         for upload in files:
             if not upload.filename:
                 continue
-            safe_name = Path(upload.filename).name
+            safe_name = Path(upload.filename).name.strip()
+            if not safe_name or safe_name in {".", ".."} or safe_name.startswith("."):
+                continue
+            if safe_name in reserved_names:
+                safe_name = f"uploaded_{safe_name}"
             dest = work_dir / safe_name
             content = await upload.read()
+            if len(content) > 50 * 1024 * 1024:
+                raise HTTPException(
+                    status_code=400, detail=f"文件 {safe_name} 超过 50MB 限制"
+                )
             dest.write_bytes(content)
 
     # 截取首行作为初始标题（Coordinator 完成后会更新为正式论文标题）
@@ -181,9 +190,22 @@ async def create_task(
 
 @router.post("/tasks/{task_id}/cancel")
 async def cancel_task(task_id: str) -> dict[str, Any]:
-    """停止正在执行的任务。"""
+    """停止正在执行的任务；若任务已不在内存运行则自动修正残留状态。"""
     stopped = task_runner.cancel_task(task_id)
     if not stopped:
+        task = await db.get_task(task_id)
+        if task and task.status in (
+            TaskStatus.RUNNING,
+            TaskStatus.PENDING,
+            TaskStatus.WAITING_HIL,
+        ):
+            recovered = (
+                TaskStatus.COMPLETED
+                if task.stage == "revision" and task.paper_markdown.strip()
+                else TaskStatus.CANCELLED
+            )
+            await db.update_task(task_id, status=recovered, stage="done" if recovered == TaskStatus.COMPLETED else task.stage)
+            return {"ok": True, "message": "已清理残留运行状态"}
         return {"ok": False, "message": "任务当前未在运行"}
     return {"ok": True, "message": "已发送停止指令"}
 
@@ -191,6 +213,9 @@ async def cancel_task(task_id: str) -> dict[str, Any]:
 @router.post("/tasks/{task_id}/hil")
 async def submit_hil(task_id: str, decision: HILDecisionRequest) -> dict[str, Any]:
     """提交人机确认节点的决策（确认继续 / 修改建模方案后继续 / 取消）。"""
+    task = await db.get_task(task_id)
+    if not task or task.status != TaskStatus.WAITING_HIL:
+        raise HTTPException(status_code=400, detail="当前任务未处于等待确认状态")
     ok = task_runner.submit_hil_decision(task_id, decision)
     if not ok:
         raise HTTPException(status_code=400, detail="当前任务未处于等待确认状态")
@@ -246,7 +271,7 @@ async def revert_task_revision(task_id: str) -> dict[str, Any]:
     latest_snap.unlink(missing_ok=True)
     remaining = len(snapshots) - 1
 
-    report, export_msg = await recompile_and_verify(
+    report, export_msg, synced_title = await recompile_and_verify(
         task_id=task_id,
         work_dir=work_dir,
         paper_md=prev_md,
@@ -262,6 +287,7 @@ async def revert_task_revision(task_id: str) -> dict[str, Any]:
             title="已撤回至上一版本",
             content=f"已恢复上一版论文内容。{export_msg}",
             payload={
+                "title": synced_title,
                 "paper_markdown": prev_md,
                 "report": report,
                 "revision_count": remaining,
@@ -270,6 +296,7 @@ async def revert_task_revision(task_id: str) -> dict[str, Any]:
     )
     return {
         "ok": True,
+        "title": synced_title,
         "paper_markdown": prev_md,
         "verify_report": report,
         "revision_count": remaining,
@@ -278,11 +305,11 @@ async def revert_task_revision(task_id: str) -> dict[str, Any]:
 
 @router.delete("/tasks/{task_id}")
 async def delete_task(task_id: str) -> dict[str, Any]:
-    """删除任务记录并清理对应的本地工作区文件夹。"""
+    """等待取消完成后再删除任务记录与本地工作区，防止并发写竞态。"""
     task = await db.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    task_runner.cancel_task(task_id)
+    await task_runner.cancel_and_wait(task_id, timeout=8.0)
     work_dir = Path(task.work_dir)
     if work_dir.exists() and work_dir.is_dir():
         shutil.rmtree(work_dir, ignore_errors=True)

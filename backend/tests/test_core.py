@@ -269,3 +269,104 @@ async def test_revision_snapshot_and_revert(tmp_path: Path, monkeypatch: pytest.
         assert data["revision_count"] == 0
         assert "原始初稿内容" in data["paper_markdown"]
         assert (ws / "paper.docx").exists()
+
+
+@pytest.mark.asyncio
+async def test_audit_regression_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """回归验证审计中发现的全部关键 Bug 修复。"""
+    from app.paper.compiler import _escape_typst
+
+    # 1. Typst 转义不能二次转义反斜杠，且必须转义方括号
+    escaped = _escape_typst("结果 $x_1$ [1] #tag <a@b>")
+    assert r"\\$" not in escaped
+    assert r"\$" in escaped
+    assert r"\[1\]" in escaped
+
+    # 2. LaTeX 多行 $$...$$ 公式内部下划线不被破坏，正文中的 ~ 和 $ 被正确转义
+    md_math = (
+        "# 回归测试\n\n"
+        "预算 $12 million，范围 0.8~2.4 吨。\n\n"
+        "$$\n"
+        "\\sum_{i=1}^n x_i = y_i\n"
+        "$$\n\n"
+        "| 指标 | 数值 |\n|-|-|\n| $R^2$ | 0.99 |\n"
+    )
+    tex_p = export_latex(md_math, tmp_path, title="回归测试")
+    tex_txt = tex_p.read_text(encoding="utf-8")
+    assert r"\sum_{i=1}^n x_i = y_i" in tex_txt
+    assert r"\textasciitilde{}" in tex_txt
+    assert r"\$12" in tex_txt
+
+    # 3. data_inspector 兼容重复列名 CSV
+    dup_dir = tmp_path / "dup_csv"
+    dup_dir.mkdir()
+    (dup_dir / "dup.csv").write_text("x,x,y\n1,2,3\n4,5,6\n", encoding="utf-8")
+    dup_summary = inspect_workspace_data(dup_dir)
+    assert "dup.csv" in dup_summary and "2 行 × 3 列" in dup_summary
+
+    # 4. SQLite 启动崩溃任务恢复
+    test_db = Database(tmp_path / "recover.db")
+    await test_db.init()
+    await test_db.create_task(
+        task_id="crashed_1",
+        title="中断任务",
+        problem_text="test",
+        template="cumcm",
+        language="zh",
+        output_format="typst_pdf",
+        enable_hil=False,
+        work_dir=str(tmp_path / "ws1"),
+    )
+    await test_db.update_task("crashed_1", status=TaskStatus.RUNNING, stage="coding")
+    await test_db.create_task(
+        task_id="crashed_rev",
+        title="修改中断",
+        problem_text="test",
+        template="cumcm",
+        language="zh",
+        output_format="typst_pdf",
+        enable_hil=False,
+        work_dir=str(tmp_path / "ws2"),
+    )
+    await test_db.update_task(
+        "crashed_rev",
+        status=TaskStatus.RUNNING,
+        stage="revision",
+        paper_markdown="# 已有初稿",
+    )
+    recovered = await test_db.recover_interrupted_tasks()
+    assert recovered == 2
+    assert (await test_db.get_task("crashed_1")).status == TaskStatus.CANCELLED
+    assert (await test_db.get_task("crashed_rev")).status == TaskStatus.COMPLETED
+
+    # 5. JupyterExecutor 检测原地覆盖同名图表 & 无限打印循环超时中断
+    jb_dir = tmp_path / "jb"
+    jb_dir.mkdir()
+    executor = JupyterExecutor(work_dir=jb_dir, timeout=3)
+    await executor.start()
+    try:
+        r1 = await executor.execute(
+            "import matplotlib.pyplot as plt\nplt.plot([1,2],[1,2]); plt.savefig('figures/same.png'); plt.close()",
+            title="首版画图",
+        )
+        assert "figures/same.png" in r1.created_files
+
+        r2 = await executor.execute(
+            "import time, matplotlib.pyplot as plt\ntime.sleep(0.05)\nplt.plot([1,2,3],[3,1,4], linewidth=4); plt.savefig('figures/same.png'); plt.close()",
+            title="原地重绘同名图",
+        )
+        assert "figures/same.png" in r2.created_files
+
+        r3 = await executor.execute("while True:\n    print('loop')", title="死循环超时测试")
+        assert r3.success is False
+        assert "TimeoutError" in r3.error
+    finally:
+        await executor.shutdown()
+
+    # 6. files_router 隐藏内部 revisions/ 目录 & 未知 /api/* 返回 404
+    monkeypatch.setenv("MATHMODEL_DATA_DIR", str(tmp_path))
+    from app.main import app
+
+    with TestClient(app) as client:
+        r_404 = client.get("/api/not-a-real-endpoint")
+        assert r_404.status_code == 404

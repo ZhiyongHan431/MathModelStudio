@@ -1,20 +1,24 @@
-"""工作区文件浏览、单文件访问、ZIP 一键打包下载与系统 Finder 打开路由。"""
+"""工作区文件浏览、安全预览/下载、ZIP 异步打包与系统 Finder 打开路由。"""
 
 from __future__ import annotations
 
+import asyncio
 import io
 import platform
 import subprocess
+import urllib.parse
 import zipfile
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.db import db
 
 router = APIRouter(prefix="/api", tags=["files"])
+
+IGNORED_DIRS = {"revisions", "__pycache__", ".ipynb_checkpoints", ".git"}
 
 
 async def _get_task_work_dir(task_id: str) -> Path:
@@ -27,24 +31,36 @@ async def _get_task_work_dir(task_id: str) -> Path:
     return work_dir
 
 
+def _is_visible_workspace_file(work_dir: Path, path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    rel_parts = path.relative_to(work_dir).parts
+    if any(part in IGNORED_DIRS or part.startswith(".") for part in rel_parts):
+        return False
+    return True
+
+
 def _resolve_safe_file(work_dir: Path, rel_path: str) -> Path:
     target = (work_dir / rel_path).resolve()
-    if work_dir != target and work_dir not in target.parents:
-        raise HTTPException(status_code=403, detail="非法文件路径")
-    if not target.exists() or not target.is_file():
+    try:
+        target.relative_to(work_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="非法文件路径") from exc
+    if not target.exists() or not target.is_file() or target.is_symlink():
         raise HTTPException(status_code=404, detail="文件不存在")
     return target
 
 
 @router.get("/tasks/{task_id}/files")
 async def list_task_files(task_id: str) -> dict[str, Any]:
-    """列出任务工作区中的所有文件（包含 figures/ 子目录图表）。"""
+    """列出任务工作区中的所有可见产物文件（过滤内部快照与缓存目录）。"""
     work_dir = await _get_task_work_dir(task_id)
     items: list[dict[str, Any]] = []
     for path in sorted(work_dir.rglob("*")):
-        if not path.is_file():
+        if not _is_visible_workspace_file(work_dir, path):
             continue
         rel = path.relative_to(work_dir).as_posix()
+        encoded_rel = urllib.parse.quote(rel, safe="/")
         ext = path.suffix.lower()
         if ext in {".png", ".jpg", ".jpeg", ".svg"}:
             category = "figure"
@@ -60,32 +76,44 @@ async def list_task_files(task_id: str) -> dict[str, Any]:
                 "path": rel,
                 "size": path.stat().st_size,
                 "category": category,
-                "url": f"/api/tasks/{task_id}/files/raw/{rel}",
+                "url": f"/api/tasks/{task_id}/files/raw/{encoded_rel}",
             }
         )
     return {"work_dir": str(work_dir), "files": items}
 
 
 @router.get("/tasks/{task_id}/files/raw/{file_path:path}")
-async def serve_task_file(task_id: str, file_path: str) -> FileResponse:
-    """读取或下载工作区内的单个文件（用于图片内嵌、PDF 预览与下载）。"""
+async def serve_task_file(
+    task_id: str,
+    file_path: str,
+    download: bool = Query(default=False),
+) -> FileResponse:
+    """读取或下载工作区内的单个文件（默认 inline 便于图片/PDF 预览，download=1 时强制下载）。"""
     work_dir = await _get_task_work_dir(task_id)
     target = _resolve_safe_file(work_dir, file_path)
-    return FileResponse(path=target, filename=target.name)
+    return FileResponse(
+        path=target,
+        filename=target.name,
+        content_disposition_type="attachment" if download else "inline",
+    )
+
+
+def _build_zip_bytes(work_dir: Path) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(work_dir.rglob("*")):
+            if _is_visible_workspace_file(work_dir, path):
+                zf.write(path, arcname=path.relative_to(work_dir).as_posix())
+    return buf.getvalue()
 
 
 @router.get("/tasks/{task_id}/files/download-zip")
 async def download_task_zip(task_id: str) -> StreamingResponse:
-    """将整个任务工作区一键打包为 ZIP 流下载。"""
+    """在后台线程打包工作区可见产物为 ZIP 流（自动跳过符号链接与内部快照）。"""
     work_dir = await _get_task_work_dir(task_id)
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for path in sorted(work_dir.rglob("*")):
-            if path.is_file():
-                zf.write(path, arcname=path.relative_to(work_dir).as_posix())
-    buf.seek(0)
+    zip_bytes = await asyncio.to_thread(_build_zip_bytes, work_dir)
     return StreamingResponse(
-        buf,
+        io.BytesIO(zip_bytes),
         media_type="application/zip",
         headers={
             "Content-Disposition": f'attachment; filename="mathmodel_{task_id}.zip"'

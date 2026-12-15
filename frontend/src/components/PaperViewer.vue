@@ -26,13 +26,28 @@ const paperExports = computed(() =>
 );
 
 function downloadHref(file: WorkspaceFile) {
-  return buildApiUrl(file.url);
+  const sep = file.url.includes("?") ? "&" : "?";
+  return buildApiUrl(`${file.url}${sep}download=1`);
+}
+
+function handleArticleClick(e: MouseEvent) {
+  const anchor = (e.target as HTMLElement | null)?.closest("a");
+  if (!anchor) return;
+  const href = anchor.getAttribute("href") || "";
+  if (/^https?:\/\//i.test(href)) {
+    e.preventDefault();
+    if (window.mathmodelDesktop?.openExternal) {
+      window.mathmodelDesktop.openExternal(href);
+    } else {
+      window.open(href, "_blank", "noopener,noreferrer");
+    }
+  }
 }
 </script>
 
 <template>
   <div class="h-full flex flex-col bg-white">
-    <!-- 导出快捷栏 -->
+    <!-- 导出快捷栏（不使用 target=_blank，避免 Electron 弹出空白孤立窗口） -->
     <div
       v-if="paperExports.length > 0"
       class="px-5 py-2.5 bg-slate-50 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2"
@@ -44,7 +59,6 @@ function downloadHref(file: WorkspaceFile) {
           :key="file.path"
           :href="downloadHref(file)"
           :download="file.name"
-          target="_blank"
           class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors"
           :class="
             file.name === 'paper.pdf'
@@ -93,6 +107,7 @@ function downloadHref(file: WorkspaceFile) {
       <article
         v-else
         class="prose-paper max-w-3xl mx-auto"
+        @click="handleArticleClick"
         v-html="renderedHtml"
       />
     </div>

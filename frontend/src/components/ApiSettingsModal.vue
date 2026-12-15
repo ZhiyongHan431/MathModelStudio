@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { ref, watch, onBeforeUnmount } from "vue";
 import {
   X,
   Eye,
@@ -27,17 +27,31 @@ const showKey = ref(false);
 const testing = ref(false);
 const testResult = ref<TestConnectionResponse | null>(null);
 const saveFeedback = ref("");
+const saveError = ref("");
+let closeTimer: number | null = null;
+
+function clearCloseTimer() {
+  if (closeTimer !== null) {
+    window.clearTimeout(closeTimer);
+    closeTimer = null;
+  }
+}
 
 watch(
   () => props.open,
   (isOpen) => {
+    clearCloseTimer();
     if (isOpen) {
       draft.value = JSON.parse(JSON.stringify(settingsStore.settings));
+      showKey.value = false;
       testResult.value = null;
       saveFeedback.value = "";
+      saveError.value = "";
     }
   }
 );
+
+onBeforeUnmount(clearCloseTimer);
 
 function currentRoleConfig(): ModelRoleConfig {
   if (draft.value.mode === "simple") {
@@ -46,15 +60,42 @@ function currentRoleConfig(): ModelRoleConfig {
   return draft.value[activeRoleTab.value];
 }
 
+function switchMode(nextMode: "simple" | "advanced") {
+  if (nextMode === "advanced" && draft.value.mode === "simple") {
+    // 切换到进阶模式时，将当前极简模式已填写的配置同步给尚未填写的角色，避免配置丢失
+    const base = draft.value.default_model;
+    for (const key of ["coordinator", "modeler", "coder", "writer"] as const) {
+      if (!draft.value[key].api_key.trim() && base.api_key.trim()) {
+        draft.value[key] = JSON.parse(JSON.stringify(base));
+      }
+    }
+  }
+  draft.value.mode = nextMode;
+  testResult.value = null;
+  saveError.value = "";
+}
+
 function applyPreset(presetId: string) {
   const preset = settingsStore.presets.find((p) => p.id === presetId);
   if (!preset) return;
   const target = currentRoleConfig();
+  const prevProvider = target.provider_id;
   target.provider_id = preset.id;
   target.protocol = preset.protocol;
-  if (preset.base_url) target.base_url = preset.base_url;
-  if (preset.default_model) target.model = preset.default_model;
+  if (preset.id === "custom") {
+    if (prevProvider !== "custom") {
+      target.base_url = "";
+      target.model = "";
+    }
+  } else {
+    target.base_url = preset.base_url;
+    target.model = preset.default_model;
+  }
+  if (prevProvider !== preset.id && !preset.requires_api_key) {
+    target.api_key = "";
+  }
   testResult.value = null;
+  saveError.value = "";
 }
 
 function activePreset() {
@@ -81,7 +122,8 @@ async function handleTest() {
 }
 
 async function handleSave() {
-  // 极简模式下同步填充各角色，切换高级模式时开箱即用
+  saveError.value = "";
+  saveFeedback.value = "";
   if (draft.value.mode === "simple") {
     const base = JSON.parse(JSON.stringify(draft.value.default_model));
     draft.value.coordinator = { ...base };
@@ -89,11 +131,16 @@ async function handleSave() {
     draft.value.coder = { ...base };
     draft.value.writer = { ...base };
   }
-  await settingsStore.saveSettings(draft.value);
-  saveFeedback.value = "已保存到本机数据库";
-  window.setTimeout(() => {
-    emit("close");
-  }, 450);
+  try {
+    await settingsStore.saveSettings(draft.value);
+    saveFeedback.value = "已保存到本机数据库";
+    clearCloseTimer();
+    closeTimer = window.setTimeout(() => {
+      emit("close");
+    }, 450);
+  } catch (err: any) {
+    saveError.value = err?.message || "保存配置失败";
+  }
 }
 
 const roleLabels: Array<{
@@ -111,7 +158,7 @@ const roleLabels: Array<{
 <template>
   <div
     v-if="open"
-    class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
+    class="titlebar-no-drag fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
     @click.self="emit('close')"
   >
     <div
@@ -141,7 +188,7 @@ const roleLabels: Array<{
         <div class="flex items-center justify-between bg-slate-50 p-1.5 rounded-xl border border-slate-200/80">
           <button
             type="button"
-            @click="draft.mode = 'simple'; testResult = null"
+            @click="switchMode('simple')"
             class="flex-1 py-2 px-3 rounded-lg text-xs font-medium transition-all"
             :class="
               draft.mode === 'simple'
@@ -153,7 +200,7 @@ const roleLabels: Array<{
           </button>
           <button
             type="button"
-            @click="draft.mode = 'advanced'; testResult = null"
+            @click="switchMode('advanced')"
             class="flex-1 py-2 px-3 rounded-lg text-xs font-medium transition-all"
             :class="
               draft.mode === 'advanced'
@@ -238,7 +285,7 @@ const roleLabels: Array<{
           <input
             v-model="currentRoleConfig().base_url"
             type="text"
-            placeholder="https://api.deepseek.com/v1"
+            placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
             class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
           />
         </div>
@@ -280,7 +327,7 @@ const roleLabels: Array<{
           <input
             v-model="currentRoleConfig().model"
             type="text"
-            placeholder="deepseek-chat / gpt-4o / claude-sonnet-4-20250514"
+            placeholder="deepseek-v4-pro / qwen-plus / gpt-4o / claude-sonnet-4-20250514"
             class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
           />
           <div
@@ -348,7 +395,7 @@ const roleLabels: Array<{
       </div>
 
       <!-- 底部操作栏 -->
-      <div class="px-6 py-3.5 bg-slate-50 border-t border-slate-200/80 flex items-center justify-between">
+      <div class="px-6 py-3.5 bg-slate-50 border-t border-slate-200/80 flex items-center justify-between gap-3">
         <button
           type="button"
           :disabled="testing"
@@ -360,7 +407,10 @@ const roleLabels: Array<{
         </button>
 
         <div class="flex items-center gap-3">
-          <span v-if="saveFeedback" class="text-xs text-emerald-600 font-medium">
+          <span v-if="saveError" class="text-xs text-rose-600 font-medium">
+            {{ saveError }}
+          </span>
+          <span v-else-if="saveFeedback" class="text-xs text-emerald-600 font-medium">
             {{ saveFeedback }}
           </span>
           <button

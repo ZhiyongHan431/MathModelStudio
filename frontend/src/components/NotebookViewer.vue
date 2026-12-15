@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { Terminal, CheckCircle2, XCircle, Image as ImageIcon, Loader2 } from "lucide-vue-next";
-import { buildApiUrl } from "@/api/client";
+import { Terminal, CheckCircle2, XCircle, Image as ImageIcon, Loader2, Ban } from "lucide-vue-next";
+import { buildApiUrl, encodeRelPath } from "@/api/client";
 import type { TaskEvent } from "@/types";
 
-defineProps<{
+const props = defineProps<{
   taskId: string;
+  isTaskBusy?: boolean;
+  cacheKey?: number;
   cells: Array<{
     id: number;
     title: string;
@@ -15,7 +17,9 @@ defineProps<{
 }>();
 
 function figureUrl(taskId: string, relPath: string) {
-  return buildApiUrl(`/api/tasks/${taskId}/files/raw/${relPath}`);
+  const encoded = encodeRelPath(relPath);
+  const suffix = props.cacheKey ? `?v=${props.cacheKey}` : "";
+  return buildApiUrl(`/api/tasks/${taskId}/files/raw/${encoded}${suffix}`);
 }
 </script>
 
@@ -47,8 +51,14 @@ function figureUrl(taskId: string, relPath: string) {
 
         <div class="flex items-center gap-1.5 text-[11px] shrink-0">
           <template v-if="!cell.result">
-            <Loader2 class="w-3.5 h-3.5 text-blue-500 animate-spin" />
-            <span class="text-blue-600">执行中...</span>
+            <template v-if="isTaskBusy">
+              <Loader2 class="w-3.5 h-3.5 text-blue-500 animate-spin" />
+              <span class="text-blue-600">执行中...</span>
+            </template>
+            <template v-else>
+              <Ban class="w-3.5 h-3.5 text-slate-400" />
+              <span class="text-slate-500">已中断</span>
+            </template>
           </template>
           <template v-else-if="cell.result.payload?.success">
             <CheckCircle2 class="w-3.5 h-3.5 text-emerald-600" />
@@ -56,7 +66,9 @@ function figureUrl(taskId: string, relPath: string) {
           </template>
           <template v-else>
             <XCircle class="w-3.5 h-3.5 text-rose-500" />
-            <span class="text-rose-600">报错（自动修复中）</span>
+            <span class="text-rose-600">
+              {{ isTaskBusy ? "报错（自动修复中）" : "执行出错" }}
+            </span>
           </template>
         </div>
       </div>
@@ -70,6 +82,11 @@ function figureUrl(taskId: string, relPath: string) {
           v-if="cell.result.payload?.stdout"
           class="text-xs font-mono text-slate-700 bg-slate-50 rounded-lg p-3 overflow-x-auto whitespace-pre-wrap max-h-72 border border-slate-200/60"
         >{{ cell.result.payload.stdout }}</pre>
+
+        <pre
+          v-if="cell.result.payload?.stderr"
+          class="text-xs font-mono text-amber-800 bg-amber-50/70 rounded-lg p-3 overflow-x-auto whitespace-pre-wrap max-h-48 border border-amber-200/70"
+        >{{ cell.result.payload.stderr }}</pre>
 
         <pre
           v-if="cell.result.payload?.error"
@@ -89,14 +106,14 @@ function figureUrl(taskId: string, relPath: string) {
           />
         </div>
 
-        <!-- 新保存的高清文件图表 -->
+        <!-- 新保存或更新的高清图表 -->
         <div
           v-if="cell.result.payload?.created_files?.length"
           class="space-y-2"
         >
           <div class="text-[11px] font-medium text-slate-500 flex items-center gap-1.5">
             <ImageIcon class="w-3.5 h-3.5 text-blue-500" />
-            生成高清图表：{{ cell.result.payload.created_files.join(", ") }}
+            生成/更新图表：{{ cell.result.payload.created_files.join(", ") }}
           </div>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
             <template v-for="fig in cell.result.payload.created_files" :key="fig">

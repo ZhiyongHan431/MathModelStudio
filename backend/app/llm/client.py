@@ -30,24 +30,18 @@ def sanitize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     found_ids.add(tid)
                     tool_msgs.append(messages[j])
                 j += 1
-            if expected_ids and expected_ids.issubset(found_ids):
-                cleaned.append(msg)
-                cleaned.extend(tool_msgs)
-            else:
-                # 补齐缺失的工具返回占位，避免整段丢失上下文
-                cleaned.append(msg)
-                cleaned.extend(tool_msgs)
-                for missing_id in expected_ids - found_ids:
-                    cleaned.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": missing_id,
-                            "content": "[Execution interrupted]",
-                        }
-                    )
+            cleaned.append(msg)
+            cleaned.extend(tool_msgs)
+            for missing_id in expected_ids - found_ids:
+                cleaned.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": missing_id,
+                        "content": "[Execution interrupted]",
+                    }
+                )
             i = j
         elif role == "tool":
-            # 跳过无前置 assistant tool_calls 的孤立 tool 消息
             i += 1
         else:
             cleaned.append(msg)
@@ -74,6 +68,16 @@ class LLMClient:
         self.max_retries = max_retries
         self.adapter = get_adapter(config.protocol)
 
+    async def _sleep_or_cancel(self, seconds: float) -> None:
+        if not self.cancel_event:
+            await asyncio.sleep(seconds)
+            return
+        try:
+            await asyncio.wait_for(self.cancel_event.wait(), timeout=seconds)
+            raise asyncio.CancelledError("任务已被用户停止")
+        except asyncio.TimeoutError:
+            return
+
     async def chat(
         self,
         messages: list[dict[str, Any]],
@@ -81,7 +85,7 @@ class LLMClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
     ) -> LLMResponse:
-        """执行异步 LLM 调用，支持指数退避重试、取消中断与 Token 统计。"""
+        """执行异步 LLM 调用，支持指数退避重试、可取消等待与 Token 统计。"""
         safe_messages = sanitize_messages(messages)
         last_error: Exception | None = None
 
@@ -111,14 +115,13 @@ class LLMClient:
                     )
                     for p in pending:
                         p.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
                     if cancel_task in done:
-                        api_task.cancel()
                         raise asyncio.CancelledError("任务已被用户停止")
                     response = api_task.result()
                 else:
                     response = await coro
 
-                # 累加 Token 消耗并广播（仅作本地透明展示，无积分扣费）
                 if response.usage.total_tokens > 0:
                     total_p, total_c = await db.add_token_usage(
                         self.task_id,
@@ -144,9 +147,9 @@ class LLMClient:
                 raise
             except Exception as exc:
                 last_error = exc
+                status_code = getattr(exc, "status_code", None)
                 err_str = str(exc)
-                # 明显的鉴权/模型错误不再盲目重试
-                if any(code in err_str for code in ("401", "403", "404", "invalid_api_key")):
+                if status_code in {400, 401, 403, 404, 422} or "invalid_api_key" in err_str.lower():
                     raise
                 if attempt + 1 < self.max_retries:
                     wait_sec = 2 ** (attempt + 1)
@@ -160,7 +163,7 @@ class LLMClient:
                             payload={"level": "warning"},
                         )
                     )
-                    await asyncio.sleep(wait_sec)
+                    await self._sleep_or_cancel(wait_sec)
 
         assert last_error is not None
         raise last_error

@@ -1,4 +1,5 @@
 const { app, BrowserWindow, Menu, ipcMain, shell, dialog } = require("electron");
+const crypto = require("node:crypto");
 const path = require("node:path");
 const fs = require("node:fs");
 const net = require("node:net");
@@ -7,7 +8,10 @@ const { spawn, execFileSync } = require("node:child_process");
 let mainWindow = null;
 let splashWindow = null;
 let backendProcess = null;
+let backendExited = true;
+let backendExitInfo = "";
 let backendUrl = "http://127.0.0.1:8000";
+let isQuitting = false;
 
 function getPaths() {
   const isPackaged = app.isPackaged;
@@ -20,8 +24,28 @@ function getPaths() {
   const bundledBinDir = isPackaged
     ? path.join(process.resourcesPath, "bin")
     : path.resolve(__dirname, "bundled-bin");
-  const appDataDir = path.join(app.getPath("userData"), "runtime");
+
+  // 使用无空格目录名 MathModelStudio，避免 macOS 上 Python venv/bin/* 的 #! shebang 因路径含空格失效
+  const appDataDir = path.join(app.getPath("appData"), "MathModelStudio", "runtime");
   fs.mkdirSync(appDataDir, { recursive: true });
+
+  // 平滑迁移旧版本（MathModel Studio/runtime）中已保存的 API Key 数据库与历史任务
+  const legacyDir = path.join(app.getPath("userData"), "runtime");
+  const newDb = path.join(appDataDir, "mathmodel_studio.db");
+  const legacyDb = path.join(legacyDir, "mathmodel_studio.db");
+  if (legacyDir !== appDataDir && !fs.existsSync(newDb) && fs.existsSync(legacyDb)) {
+    try {
+      fs.copyFileSync(legacyDb, newDb);
+      const legacyWs = path.join(legacyDir, "workspaces");
+      const newWs = path.join(appDataDir, "workspaces");
+      if (fs.existsSync(legacyWs) && !fs.existsSync(newWs)) {
+        fs.cpSync(legacyWs, newWs, { recursive: true });
+      }
+    } catch (err) {
+      console.error("[migrate] legacy data migration skipped:", err);
+    }
+  }
+
   return { isPackaged, backendDir, frontendDist, bundledBinDir, appDataDir };
 }
 
@@ -107,6 +131,13 @@ function findUvBinary(bundledBinDir) {
   for (const uvBin of candidates) {
     try {
       if (uvBin.includes(path.sep) && !fs.existsSync(uvBin)) continue;
+      if (uvBin.startsWith(bundledBinDir)) {
+        try {
+          fs.chmodSync(uvBin, 0o755);
+        } catch {
+          // read-only app bundle is fine if already +x
+        }
+      }
       execFileSync(uvBin, ["--version"], { stdio: "ignore" });
       return uvBin;
     } catch {
@@ -114,6 +145,16 @@ function findUvBinary(bundledBinDir) {
     }
   }
   return null;
+}
+
+function hasXcodeClt() {
+  if (process.platform !== "darwin") return true;
+  try {
+    execFileSync("xcode-select", ["-p"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function findSystemPython() {
@@ -140,8 +181,7 @@ function findSystemPython() {
     `${home}/miniforge3/bin/python3`,
     `${home}/mambaforge/bin/python3`,
     `${home}/.pyenv/shims/python3`,
-    "/usr/bin/python3",
-    "python3",
+    ...(hasXcodeClt() ? ["/usr/bin/python3"] : []),
   ].filter(Boolean);
 
   for (const bin of candidates) {
@@ -159,6 +199,11 @@ function findSystemPython() {
   return null;
 }
 
+function computeReqHash(reqFile) {
+  const content = fs.readFileSync(reqFile);
+  return crypto.createHash("sha256").update(content).digest("hex").slice(0, 12);
+}
+
 async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
   const devVenvPython = path.join(backendDir, ".venv", "bin", "python");
   if (!app.isPackaged && fs.existsSync(devVenvPython)) {
@@ -168,7 +213,8 @@ async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
   const venvDir = path.join(appDataDir, "venv");
   const venvPython = path.join(venvDir, "bin", "python");
   const reqFile = path.join(backendDir, "requirements.txt");
-  const stampFile = path.join(venvDir, ".installed_v3");
+  const reqHash = computeReqHash(reqFile);
+  const stampFile = path.join(venvDir, `.installed_${reqHash}`);
 
   if (fs.existsSync(venvPython) && fs.existsSync(stampFile)) {
     return venvPython;
@@ -184,12 +230,23 @@ async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
   const uvBin = findUvBinary(bundledBinDir);
 
   if (uvBin) {
-    // 优先使用内置 uv：即使本机完全没有 Python / Homebrew，也会自动下载独立 Python 3.12
     if (!fs.existsSync(venvPython)) {
-      updateSplashStatus("首次启动：正在自动配置独立 Python 3.12 环境（无需手动安装）...");
-      await runCommandAsync(uvBin, ["venv", "--python", "3.12", venvDir], { env });
+      updateSplashStatus("首次启动：正在自动配置独立 Python 3.12 环境...");
+      try {
+        await runCommandAsync(uvBin, ["venv", "--python", "3.12", venvDir], { env });
+      } catch (uvVenvErr) {
+        // 国内网络下载独立 Python 失败时自动回退到本机已安装的 Python 3.10+
+        const sysPy = findSystemPython();
+        if (!sysPy) {
+          throw new Error(
+            `自动拉取 Python 3.12 失败且本机未找到 Python 3.10+。请检查网络后重试，或先安装 Python 3.12。\n详情：${uvVenvErr.message}`
+          );
+        }
+        updateSplashStatus("已切换使用本机 Python 创建虚拟环境...");
+        await runCommandAsync(uvBin, ["venv", "--python", sysPy, venvDir], { env });
+      }
     }
-    updateSplashStatus("首次启动：正在安装科学计算与建模依赖（约 30~90 秒，仅需一次）...");
+    updateSplashStatus("正在同步科学计算与建模依赖（首次约 30~90 秒）...");
     try {
       await runCommandAsync(
         uvBin,
@@ -217,12 +274,11 @@ async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
     return venvPython;
   }
 
-  // 回退路径：探测本机已有的 Python 3.10+
   updateSplashStatus("正在检测本机 Python 3.10+ 运行时...");
   const sysPy = findSystemPython();
   if (!sysPy) {
     throw new Error(
-      "未检测到内置 uv 或本机 Python 3.10+。请下载最新的 GitHub Release 安装包，或安装 Python 3.12 后重试。"
+      "未检测到内置 uv 或本机 Python 3.10+。请安装 Python 3.12（https://www.python.org/downloads/macos/）后重试。"
     );
   }
 
@@ -231,7 +287,7 @@ async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
     await runCommandAsync(sysPy, ["-m", "venv", venvDir], { env });
   }
 
-  updateSplashStatus("首次启动：正在安装科学计算与建模依赖（约 1~2 分钟，仅需一次）...");
+  updateSplashStatus("正在同步科学计算与建模依赖（首次约 1~2 分钟）...");
   await runCommandAsync(venvPython, ["-m", "pip", "install", "--upgrade", "pip"], { env });
   await runCommandAsync(venvPython, ["-m", "pip", "install", "-r", reqFile], { env });
 
@@ -242,13 +298,16 @@ async function ensurePythonVenv(backendDir, bundledBinDir, appDataDir) {
 async function waitForHealth(url, timeoutMs = 40000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (backendExited) {
+      throw new Error(`本地后端提前退出：${backendExitInfo || "未知错误"}`);
+    }
     try {
       const res = await fetch(`${url}/api/health`);
       if (res.ok) return true;
     } catch {
       // retry
     }
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 250));
   }
   return false;
 }
@@ -266,6 +325,10 @@ async function startBackend() {
     MATHMODEL_FRONTEND_DIST: frontendDist,
     PYTHONUTF8: "1",
   });
+
+  let stderrTail = "";
+  backendExited = false;
+  backendExitInfo = "";
 
   backendProcess = spawn(
     pythonBin,
@@ -286,23 +349,52 @@ async function startBackend() {
   );
 
   backendProcess.stdout.on("data", (d) => process.stdout.write(`[backend] ${d}`));
-  backendProcess.stderr.on("data", (d) => process.stderr.write(`[backend] ${d}`));
+  backendProcess.stderr.on("data", (d) => {
+    const text = d.toString();
+    stderrTail = (stderrTail + text).slice(-1200);
+    process.stderr.write(`[backend] ${text}`);
+  });
+  backendProcess.on("exit", (code, signal) => {
+    backendExited = true;
+    backendExitInfo = `code=${code}, signal=${signal}\n${stderrTail}`;
+    backendProcess = null;
+  });
 
   const healthy = await waitForHealth(backendUrl, 40000);
   if (!healthy) {
-    throw new Error("本地 Python 后端未能在 40 秒内启动就绪，请重试或检查网络。");
+    throw new Error(`本地 Python 后端未能在 40 秒内启动就绪。\n${stderrTail}`);
   }
 }
 
-function stopBackend() {
-  if (backendProcess && !backendProcess.killed) {
-    backendProcess.kill("SIGTERM");
-    setTimeout(() => {
-      if (backendProcess && !backendProcess.killed) {
-        backendProcess.kill("SIGKILL");
+function stopBackendGracefully() {
+  return new Promise((resolve) => {
+    if (!backendProcess || backendExited) {
+      resolve();
+      return;
+    }
+    const proc = backendProcess;
+    const timer = setTimeout(() => {
+      if (!backendExited) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
       }
+      resolve();
     }, 3000);
-  }
+
+    proc.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
 }
 
 function createSplashWindow() {
@@ -340,7 +432,31 @@ function createMainWindow() {
   });
 
   const devUrl = process.env.ELECTRON_DEV_URL;
-  mainWindow.loadURL(devUrl || backendUrl);
+  const targetUrl = devUrl || backendUrl;
+
+  // 拦截新窗口打开请求：外链交由系统浏览器，禁止弹出空白孤立 Electron 窗口
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      if (url.startsWith(backendUrl)) {
+        mainWindow.webContents.downloadURL(url);
+      } else {
+        shell.openExternal(url);
+      }
+    }
+    return { action: "deny" };
+  });
+
+  // 防止拖拽文件或点击外部链接导致主窗口跳离本地应用
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    if (!url.startsWith(targetUrl) && !url.startsWith(backendUrl)) {
+      event.preventDefault();
+      if (/^https?:\/\//i.test(url)) {
+        shell.openExternal(url);
+      }
+    }
+  });
+
+  mainWindow.loadURL(targetUrl);
 
   mainWindow.on("closed", () => {
     mainWindow = null;
@@ -354,7 +470,9 @@ ipcMain.handle("reveal-in-finder", async (_evt, dirPath) => {
   }
 });
 ipcMain.handle("open-external", async (_evt, url) => {
-  if (url) await shell.openExternal(url);
+  if (typeof url === "string" && /^https?:\/\//i.test(url)) {
+    await shell.openExternal(url);
+  }
 });
 
 app.whenReady().then(async () => {
@@ -374,22 +492,43 @@ app.whenReady().then(async () => {
     }
     dialog.showErrorBox("MathModel Studio 启动失败", String(err.message || err));
     app.quit();
+    return;
   }
 
-  app.on("activate", () => {
+  app.on("activate", async () => {
     if (BrowserWindow.getAllWindows().length === 0) {
+      if (backendExited) {
+        try {
+          createSplashWindow();
+          await startBackend();
+        } catch (err) {
+          dialog.showErrorBox("后端重启失败", String(err.message || err));
+          return;
+        } finally {
+          if (splashWindow) {
+            splashWindow.close();
+            splashWindow = null;
+          }
+        }
+      }
       createMainWindow();
     }
   });
 });
 
-app.on("before-quit", () => {
-  stopBackend();
+app.on("before-quit", (event) => {
+  if (isQuitting) return;
+  if (backendProcess && !backendExited) {
+    event.preventDefault();
+    isQuitting = true;
+    stopBackendGracefully().finally(() => {
+      app.exit(0);
+    });
+  }
 });
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
-    stopBackend();
     app.quit();
   }
 });

@@ -35,7 +35,7 @@
   @apply list-decimal pl-6 my-3 space-y-1;
 }
 .prose-paper table {
-  @apply w-full border-collapse my-4 text-sm;
+  @apply block w-full overflow-x-auto border-collapse my-4 text-sm;
 }
 .prose-paper th {
   @apply bg-slate-100 font-semibold text-left px-3 py-2 border border-slate-200;
